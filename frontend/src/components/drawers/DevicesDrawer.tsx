@@ -41,6 +41,7 @@ const formatTimestamp = (value?: string): string => {
 export const DevicesDrawer: React.FC<DevicesDrawerProps> = ({ currency, onDataMutated }) => {
   const { t } = useTranslation();
   const [devices, setDevices] = useState<DeviceSummary[]>([]);
+  const [isLoading, setIsLoading] = useState<boolean>(true);
   const [localDeviceId, setLocalDeviceId] = useState("");
   const [aliasDrafts, setAliasDrafts] = useState<Record<string, string>>({});
   const [newDeviceId, setNewDeviceId] = useState("");
@@ -50,6 +51,7 @@ export const DevicesDrawer: React.FC<DevicesDrawerProps> = ({ currency, onDataMu
 
   useEffect(() => {
     let cancelled = false;
+    setIsLoading(true);
     Promise.all([fetchDevices(), fetchLANSelf().catch(() => ({ device_id: "" }))])
       .then(([list, self]) => {
         if (cancelled) return;
@@ -61,7 +63,10 @@ export const DevicesDrawer: React.FC<DevicesDrawerProps> = ({ currency, onDataMu
         });
         setAliasDrafts(drafts);
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setIsLoading(false);
+      });
 
     return () => {
       cancelled = true;
@@ -166,11 +171,20 @@ export const DevicesDrawer: React.FC<DevicesDrawerProps> = ({ currency, onDataMu
         </div>
       </div>
 
-      {devices.length === 0 && (
-        <div className={DRAWER_EMPTY_CLASS}>{t("devices.no_devices")}</div>
+      {isLoading ? (
+        <div className="space-y-3" data-testid="devices-loading-skeleton">
+          <div className="h-28 animate-pulse rounded-xl bg-slate-100 dark:bg-slate-800" />
+          <div className="h-28 animate-pulse rounded-xl bg-slate-100 dark:bg-slate-800" />
+          <div className="h-28 animate-pulse rounded-xl bg-slate-100 dark:bg-slate-800" />
+        </div>
+      ) : (
+        devices.length === 0 && (
+          <div className={DRAWER_EMPTY_CLASS}>{t("devices.no_devices")}</div>
+        )
       )}
 
-      {devices.map((device) => {
+      {!isLoading &&
+        devices.map((device) => {
         const isLocal = device.id === localDeviceId;
         const isConfirming = confirmingDeleteId === device.id;
         return (

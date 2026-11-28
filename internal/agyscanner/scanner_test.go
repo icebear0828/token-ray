@@ -8,7 +8,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"ai-flight-dashboard/internal/calculator"
 	"ai-flight-dashboard/internal/db"
@@ -120,15 +123,25 @@ func TestScanIncrementalOffset(t *testing.T) {
 	step1 := makeStep(1000, 100, 0, "gemini-3-flash-a", "2026-05-26T10:00:00Z")
 	step2 := makeStep(2000, 200, 500, "gemini-3-flash-a", "2026-05-26T10:01:00Z")
 
+	var mu sync.Mutex
 	currentSteps := []GeneratorMetadata{step1}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		stepsCopy := append([]GeneratorMetadata(nil), currentSteps...)
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/GetAllCascadeTrajectories"):
-			w.Write([]byte(fakeSummariesJSON(cascadeID)))
+			resp := TrajectoriesResponse{
+				Summaries: map[string]TrajectorySummary{
+					cascadeID: {StepCount: len(stepsCopy), Status: "CASCADE_RUN_STATUS_IDLE"},
+				},
+			}
+			b, _ := json.Marshal(resp)
+			w.Write(b)
 		case strings.HasSuffix(r.URL.Path, "/GetCascadeTrajectory"):
-			w.Write([]byte(fakeTrajectoryJSON(cascadeID, currentSteps)))
+			w.Write([]byte(fakeTrajectoryJSON(cascadeID, stepsCopy)))
 		}
 	}))
 	defer srv.Close()
@@ -166,7 +179,9 @@ func TestScanIncrementalOffset(t *testing.T) {
 	}
 
 	// Add a second step
+	mu.Lock()
 	currentSteps = []GeneratorMetadata{step1, step2}
+	mu.Unlock()
 	n, err = s.ScanWithPort(port)
 	if err != nil {
 		t.Fatalf("third scan: %v", err)
@@ -374,5 +389,327 @@ func TestScanTranscripts(t *testing.T) {
 	}
 	if n2 != 0 {
 		t.Errorf("expected 0 new records on second scan, got %d", n2)
+	}
+}
+
+type spyTxSink struct {
+	inner           *source.DBSink
+	allOffsetsCalls int
+	offsetCalls     int
+	directEmitCalls int
+	runInTxCalls    int
+	txEmitCalls     int
+}
+
+func (s *spyTxSink) DeviceID() string { return s.inner.DeviceID() }
+func (s *spyTxSink) Emit(u model.TokenUsage, filePath string) error {
+	s.directEmitCalls++
+	return s.inner.Emit(u, filePath)
+}
+func (s *spyTxSink) Offset(key string) (int64, error) {
+	s.offsetCalls++
+	return s.inner.Offset(key)
+}
+func (s *spyTxSink) SetOffset(key string, offset int64) error {
+	return s.inner.SetOffset(key, offset)
+}
+func (s *spyTxSink) Supersede(src, filePath, deviceID, uuidPrefix string) (int64, error) {
+	return s.inner.Supersede(src, filePath, deviceID, uuidPrefix)
+}
+func (s *spyTxSink) AllOffsets() (map[string]int64, error) {
+	s.allOffsetsCalls++
+	return s.inner.AllOffsets()
+}
+func (s *spyTxSink) RunInTx(fn func(source.Sink) error) error {
+	s.runInTxCalls++
+	return s.inner.RunInTx(func(txSink source.Sink) error {
+		return fn(&spyInnerTxSink{inner: txSink, parent: s})
+	})
+}
+
+type spyInnerTxSink struct {
+	inner  source.Sink
+	parent *spyTxSink
+}
+
+func (s *spyInnerTxSink) DeviceID() string { return s.inner.DeviceID() }
+func (s *spyInnerTxSink) Emit(u model.TokenUsage, filePath string) error {
+	s.parent.txEmitCalls++
+	return s.inner.Emit(u, filePath)
+}
+func (s *spyInnerTxSink) Offset(key string) (int64, error)         { return s.inner.Offset(key) }
+func (s *spyInnerTxSink) SetOffset(key string, offset int64) error { return s.inner.SetOffset(key, offset) }
+func (s *spyInnerTxSink) Supersede(src, filePath, deviceID, uuidPrefix string) (int64, error) {
+	return s.inner.Supersede(src, filePath, deviceID, uuidPrefix)
+}
+
+func TestScanSkipsUnchangedStepCount(t *testing.T) {
+	cascadeID := "stepcount-skip-001"
+	step1 := makeStep(1000, 100, 0, "gemini-3-flash-a", "2026-05-26T10:00:00Z")
+	step2 := makeStep(2000, 200, 500, "gemini-3-flash-a", "2026-05-26T10:01:00Z")
+	step3 := makeStep(3000, 300, 100, "gemini-3-flash-a", "2026-05-26T10:02:00Z")
+
+	var mu sync.Mutex
+	stepCount := 5
+	currentSteps := []GeneratorMetadata{step1, step2}
+	var trajectoryCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		sc := stepCount
+		stepsCopy := append([]GeneratorMetadata(nil), currentSteps...)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/GetAllCascadeTrajectories"):
+			resp := TrajectoriesResponse{
+				Summaries: map[string]TrajectorySummary{
+					cascadeID: {StepCount: sc, Status: "CASCADE_RUN_STATUS_IDLE"},
+				},
+			}
+			b, _ := json.Marshal(resp)
+			w.Write(b)
+		case strings.HasSuffix(r.URL.Path, "/GetCascadeTrajectory"):
+			trajectoryCalls.Add(1)
+			w.Write([]byte(fakeTrajectoryJSON(cascadeID, stepsCopy)))
+		}
+	}))
+	defer srv.Close()
+
+	port := portFromURL(t, srv.URL)
+	database, calc := testutil.NewTestDBAndCalc(t)
+	sink, _ := newTestSink(t, database, calc, "test-device")
+	s := &Scanner{
+		sink:     sink,
+		LogDir:   t.TempDir(),
+		HistPath: filepath.Join(t.TempDir(), "history.jsonl"),
+	}
+
+	// Tick 1: fetches trajectory and emits 2 records.
+	n, err := s.ScanWithPort(port)
+	if err != nil {
+		t.Fatalf("tick 1: %v", err)
+	}
+	if n != 2 || trajectoryCalls.Load() != 1 {
+		t.Fatalf("tick 1: want n=2 calls=1, got n=%d calls=%d", n, trajectoryCalls.Load())
+	}
+
+	// Tick 2: StepCount unchanged -> 0 /GetCascadeTrajectory calls!
+	n, err = s.ScanWithPort(port)
+	if err != nil {
+		t.Fatalf("tick 2: %v", err)
+	}
+	if n != 0 || trajectoryCalls.Load() != 1 {
+		t.Fatalf("tick 2: unchanged StepCount must skip GetCascadeTrajectory (want n=0 calls=1, got n=%d calls=%d)", n, trajectoryCalls.Load())
+	}
+
+	// Simulate DB offset reset to 0 -> must NOT skip even though StepCount is unchanged.
+	if err := database.SetOffset("agy:"+cascadeID+":gmCount", 0); err != nil {
+		t.Fatalf("reset offset: %v", err)
+	}
+	n, err = s.ScanWithPort(port)
+	if err != nil {
+		t.Fatalf("tick 3 after offset reset: %v", err)
+	}
+	if n != 2 || trajectoryCalls.Load() != 2 {
+		t.Fatalf("tick 3: offset reset must refetch (want n=2 calls=2, got n=%d calls=%d)", n, trajectoryCalls.Load())
+	}
+
+	// Tick 4: StepCount increments -> fetches and emits 1 new record.
+	mu.Lock()
+	stepCount = 6
+	currentSteps = []GeneratorMetadata{step1, step2, step3}
+	mu.Unlock()
+	n, err = s.ScanWithPort(port)
+	if err != nil {
+		t.Fatalf("tick 4: %v", err)
+	}
+	if n != 1 || trajectoryCalls.Load() != 3 {
+		t.Fatalf("tick 4: incremented StepCount must refetch (want n=1 calls=3, got n=%d calls=%d)", n, trajectoryCalls.Load())
+	}
+}
+
+func TestScanHandlesZeroStepCountWithFullIntervalThrottle(t *testing.T) {
+	cascadeID := "zero-stepcount-001"
+	step1 := makeStep(1000, 100, 0, "gemini-3-flash-a", "2026-05-26T10:00:00Z")
+	step2 := makeStep(2000, 200, 0, "gemini-3-flash-a", "2026-05-26T10:01:00Z")
+
+	var mu sync.Mutex
+	currentSteps := []GeneratorMetadata{step1}
+	var trajectoryCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		stepsCopy := append([]GeneratorMetadata(nil), currentSteps...)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/GetAllCascadeTrajectories"):
+			resp := TrajectoriesResponse{
+				Summaries: map[string]TrajectorySummary{
+					cascadeID: {StepCount: 0, Status: "CASCADE_RUN_STATUS_IDLE"},
+				},
+			}
+			b, _ := json.Marshal(resp)
+			w.Write(b)
+		case strings.HasSuffix(r.URL.Path, "/GetCascadeTrajectory"):
+			trajectoryCalls.Add(1)
+			w.Write([]byte(fakeTrajectoryJSON(cascadeID, stepsCopy)))
+		}
+	}))
+	defer srv.Close()
+
+	port := portFromURL(t, srv.URL)
+	database, calc := testutil.NewTestDBAndCalc(t)
+	sink, _ := newTestSink(t, database, calc, "test-device")
+	s := &Scanner{
+		sink:         sink,
+		LogDir:       t.TempDir(),
+		HistPath:     filepath.Join(t.TempDir(), "history.jsonl"),
+		fullInterval: 50 * time.Millisecond,
+	}
+
+	// Tick 1: initial fetch.
+	n, err := s.ScanWithPort(port)
+	if err != nil || n != 1 || trajectoryCalls.Load() != 1 {
+		t.Fatalf("tick 1: err=%v n=%d calls=%d", err, n, trajectoryCalls.Load())
+	}
+
+	// Tick 2 immediately: throttled within fullInterval.
+	n, err = s.ScanWithPort(port)
+	if err != nil || n != 0 || trajectoryCalls.Load() != 1 {
+		t.Fatalf("tick 2: expected throttled skip, got err=%v n=%d calls=%d", err, n, trajectoryCalls.Load())
+	}
+
+	// Wait past fullInterval and add step2: must refetch.
+	time.Sleep(60 * time.Millisecond)
+	mu.Lock()
+	currentSteps = []GeneratorMetadata{step1, step2}
+	mu.Unlock()
+	n, err = s.ScanWithPort(port)
+	if err != nil || n != 1 || trajectoryCalls.Load() != 2 {
+		t.Fatalf("tick 3: expected refetch after fullInterval, got err=%v n=%d calls=%d", err, n, trajectoryCalls.Load())
+	}
+}
+
+func TestScanTrajectoryPreloadsOffsetsAndBatchesRunInTx(t *testing.T) {
+	cascadeID := "tx-batch-001"
+	steps := []GeneratorMetadata{
+		makeStep(1000, 100, 0, "gemini-3-flash-a", "2026-05-26T10:00:00Z"),
+		makeStep(2000, 200, 100, "gemini-3-flash-a", "2026-05-26T10:01:00Z"),
+		makeStep(3000, 300, 200, "gemini-3-flash-a", "2026-05-26T10:02:00Z"),
+	}
+	var trajectoryCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/GetAllCascadeTrajectories"):
+			resp := TrajectoriesResponse{
+				Summaries: map[string]TrajectorySummary{
+					cascadeID: {StepCount: 3, Status: "CASCADE_RUN_STATUS_IDLE"},
+				},
+			}
+			b, _ := json.Marshal(resp)
+			w.Write(b)
+		case strings.HasSuffix(r.URL.Path, "/GetCascadeTrajectory"):
+			trajectoryCalls.Add(1)
+			w.Write([]byte(fakeTrajectoryJSON(cascadeID, steps)))
+		}
+	}))
+	defer srv.Close()
+
+	port := portFromURL(t, srv.URL)
+	logDir := t.TempDir()
+	logPath := filepath.Join(logDir, "cli-20261128_100000.log")
+	if err := os.WriteFile(logPath, []byte(logPortLine(os.Getpid(), port)), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	database, calc := testutil.NewTestDBAndCalc(t)
+	dbSink := source.NewDBSink(database, calc, "test-device", nil)
+	spy := &spyTxSink{inner: dbSink}
+
+	s := &Scanner{
+		sink:     spy,
+		LogDir:   logDir,
+		HistPath: filepath.Join(t.TempDir(), "history.jsonl"),
+	}
+
+	// Tick 1: preloads offsets once, wraps all 3 emits + SetOffset in 1 RunInTx.
+	n, err := s.Scan()
+	if err != nil {
+		t.Fatalf("tick 1 Scan: %v", err)
+	}
+	if n != 3 {
+		t.Fatalf("tick 1: want 3 records, got %d", n)
+	}
+	if spy.allOffsetsCalls != 1 {
+		t.Fatalf("tick 1: expected AllOffsets called once, got %d", spy.allOffsetsCalls)
+	}
+	if spy.offsetCalls != 0 {
+		t.Fatalf("tick 1: expected 0 per-key Offset queries, got %d", spy.offsetCalls)
+	}
+	if spy.runInTxCalls != 1 || spy.directEmitCalls != 0 || spy.txEmitCalls != 3 {
+		t.Fatalf("tick 1: expected 1 RunInTx with 3 tx emits and 0 direct emits, got tx=%d direct=%d txEmits=%d",
+			spy.runInTxCalls, spy.directEmitCalls, spy.txEmitCalls)
+	}
+
+	// Tick 2: unchanged StepCount -> 0 new GetCascadeTrajectory calls, 0 new RunInTx calls.
+	n, err = s.Scan()
+	if err != nil {
+		t.Fatalf("tick 2 Scan: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("tick 2: want 0 new records, got %d", n)
+	}
+	if trajectoryCalls.Load() != 1 {
+		t.Fatalf("tick 2: expected 0 additional GetCascadeTrajectory calls (total 1), got %d", trajectoryCalls.Load())
+	}
+	if spy.runInTxCalls != 1 {
+		t.Fatalf("tick 2: expected 0 additional RunInTx calls, got %d", spy.runInTxCalls)
+	}
+}
+
+func TestScanTranscriptsBatchesRunInTx(t *testing.T) {
+	database, calc := testutil.NewTestDBAndCalc(t)
+	dir := t.TempDir()
+
+	brainDir := filepath.Join(dir, "brain")
+	cascadeID := "conv-tx-001"
+	logDir := filepath.Join(brainDir, cascadeID, ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	transcriptPath := filepath.Join(logDir, "transcript.jsonl")
+	transcriptContent := strings.Join([]string{
+		`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-07T10:00:05Z","input_tokens":5000,"cache_read_tokens":1000,"output_tokens":200}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-11-07T10:00:10Z","input_tokens":3000,"cache_read_tokens":500,"output_tokens":100}`,
+		`{"step_index":3,"type":"PLANNER_RESPONSE","created_at":"2026-11-07T10:00:15Z","input_tokens":4000,"cache_read_tokens":200,"output_tokens":150}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(transcriptPath, []byte(transcriptContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	dbSink := source.NewDBSink(database, calc, "local", nil)
+	spy := &spyTxSink{inner: dbSink}
+
+	s := &Scanner{
+		sink:     spy,
+		LogDir:   filepath.Join(dir, "log"),
+		BrainDir: brainDir,
+	}
+
+	n, err := s.ScanTranscripts()
+	if err != nil {
+		t.Fatalf("ScanTranscripts: %v", err)
+	}
+	if n != 3 {
+		t.Fatalf("expected 3 records, got %d", n)
+	}
+	if spy.runInTxCalls != 1 || spy.directEmitCalls != 0 || spy.txEmitCalls != 3 {
+		t.Fatalf("expected 1 RunInTx with 3 tx emits and 0 direct emits, got tx=%d direct=%d txEmits=%d",
+			spy.runInTxCalls, spy.directEmitCalls, spy.txEmitCalls)
 	}
 }

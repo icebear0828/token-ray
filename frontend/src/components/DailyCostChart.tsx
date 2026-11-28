@@ -11,6 +11,7 @@ interface DailyCostChartProps {
   period: string;
   currency: CurrencyCode;
   loading?: boolean;
+  refreshing?: boolean;
 }
 
 const SKELETON_BAR_HEIGHTS = [
@@ -29,6 +30,7 @@ export const DailyCostChart = React.memo(function DailyCostChart({
   period,
   currency,
   loading = false,
+  refreshing = false,
 }: DailyCostChartProps) {
   const { t } = useTranslation();
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
@@ -58,7 +60,11 @@ export const DailyCostChart = React.memo(function DailyCostChart({
       : 0;
 
   return (
-    <div className="flex h-full flex-col justify-between rounded-xl border border-slate-200/90 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:border-slate-800 dark:bg-slate-900 dark:shadow-none">
+    <div
+      data-testid="daily-cost-chart"
+      data-refreshing={refreshing ? "true" : "false"}
+      className="flex h-full flex-col justify-between rounded-xl border border-slate-200/90 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:border-slate-800 dark:bg-slate-900 dark:shadow-none"
+    >
       {/* Header */}
       <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
         <div>
@@ -178,7 +184,11 @@ export const DailyCostChart = React.memo(function DailyCostChart({
       </div>
 
       {/* Handcrafted Bar Chart Canvas */}
-      <div className="relative mt-1 flex h-44 select-none flex-col">
+      <div
+        className={`relative mt-1 flex h-44 select-none flex-col transition-opacity duration-150 ${
+          refreshing && !loading ? "opacity-60" : "opacity-100"
+        }`}
+      >
         {/* Plot Box (0%..100% height shared by gridlines, avg reference line, and bars) */}
         <div className="relative flex-1">
           {/* Horizontal Dashed Gridlines */}

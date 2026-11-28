@@ -131,6 +131,7 @@
     "empty_models": "No model telemetry recorded for this filter scope",
     "empty_projects": "No project directories found in session logs",
     "search_placeholder": "Filter models or projects...",
+    "load_more": "Load +{{step}} more ({{remaining}} left)",
     "show_all": "Show all ({{count}})",
     "show_less": "Show top {{count}}",
     "showing_cap": "Showing top {{shown}} of {{total}}"
@@ -191,6 +192,10 @@
     "add_model": "Add Model",
     "model_placeholder": "Model id, e.g. claude-sonnet-5",
     "add_btn": "Add",
+    "search_placeholder": "Search models...",
+    "showing_count": "Showing {{shown}} of {{total}} models",
+    "load_more": "Show more (+{{step}}, {{remaining}} left)",
+    "no_matches": "No models match your search",
     "no_entries": "No pricing entries yet",
     "remove": "Remove"
   },

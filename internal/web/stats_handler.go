@@ -32,11 +32,11 @@ func handleStats(w http.ResponseWriter, r *http.Request, database *db.DB, calc *
 	switch detail {
 	case "", "full":
 		build = func() (*model.StatsResponse, error) {
-			return dashboard.BuildStats(database, calc, deviceID, source, period, isPaused)
+			return dashboard.BuildStatsWithCache(statsCache, database, calc, deviceID, source, period, isPaused)
 		}
 	case "summary":
 		build = func() (*model.StatsResponse, error) {
-			return dashboard.BuildStatsSummary(database, calc, deviceID, source, period, isPaused)
+			return dashboard.BuildStatsSummaryWithCache(statsCache, database, calc, deviceID, source, period, isPaused)
 		}
 	case "details":
 		build = func() (*model.StatsResponse, error) {
