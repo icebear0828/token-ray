@@ -110,6 +110,16 @@ const mergeHydrated = (summary: DashboardData, details: DashboardData): Dashboar
 const telemetrySignature = (summary: DashboardData, details: DashboardData) =>
   `${JSON.stringify(summary)}\u0000${JSON.stringify(details)}`;
 
+type SettledResult<T> = { ok: true; value: T } | { ok: false; error: unknown };
+
+const settlePromise = <T,>(promise: Promise<T>): Promise<SettledResult<T>> =>
+  promise.then(
+    (value): SettledResult<T> => ({ ok: true, value }),
+    (error: unknown): SettledResult<T> => ({ ok: false, error })
+  );
+
+const POLL_INTERVAL_MS = 5000;
+
 export function App() {
   const { t, i18n } = useTranslation();
 
@@ -140,6 +150,7 @@ export function App() {
   const [data, setData] = useState<DashboardData | null>(null);
   const [sourceDescriptors, setSourceDescriptors] = useState<SourceDescriptor[]>([]);
   const [isSummaryLoading, setIsSummaryLoading] = useState<boolean>(false);
+  const [isChartRefreshing, setIsChartRefreshing] = useState<boolean>(false);
   const [isHydratingDetails, setIsHydratingDetails] = useState<boolean>(true);
   const [loadError, setLoadError] = useState<string>("");
   const [pauseBusy, setPauseBusy] = useState<boolean>(false);
@@ -159,6 +170,11 @@ export function App() {
 
   const requestSeqRef = useRef<number>(0);
   const abortRef = useRef<AbortController | null>(null);
+  const inFlightForegroundRef = useRef<boolean>(false);
+  const inFlightBackgroundRef = useRef<boolean>(false);
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scheduleNextPollRef = useRef<() => void>(() => undefined);
+  const loadedScopeRef = useRef<string>("");
   const statsCacheRef = useRef<Map<string, DashboardData>>(new Map());
   const pollSignatureRef = useRef<string>("");
 
@@ -173,45 +189,68 @@ export function App() {
   }, [refreshSources]);
 
   /**
-   * Two-stage progressive fetch:
-   * Stage 1: detail=summary -> instant first paint for KPIs & charts
-   * Stage 2: detail=details -> hydrates models & projects asynchronously
-   *
-   * The details response intentionally omits periods, charts and devices, so it
-   * must be merged into the last summary rather than replacing it.
+   * Parallel progressive fetch:
+   * Fires detail=summary and detail=details simultaneously to avoid serial
+   * waterfall latency. Foreground actions paint summary as soon as it resolves
+   * and hydrate details once ready; background polls never abort an in-flight
+   * foreground request and never stack overlapping ticks.
    */
   const loadTelemetry = useCallback(
-    async (isBackgroundPoll = false) => {
+    async (isBackgroundPoll = false, options?: { force?: boolean }) => {
+      if (isBackgroundPoll) {
+        if (inFlightForegroundRef.current) return;
+        if (inFlightBackgroundRef.current && !options?.force) return;
+      }
+
       const seq = ++requestSeqRef.current;
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
 
+      if (isBackgroundPoll) {
+        inFlightBackgroundRef.current = true;
+      } else {
+        inFlightForegroundRef.current = true;
+        inFlightBackgroundRef.current = false;
+      }
+
+      const scopeKey = `${selectedDevice}|${selectedSource}`;
       const cacheKey = statsCacheKey(selectedDevice, selectedSource, selectedWindow);
       const cached = isBackgroundPoll ? undefined : statsCacheRef.current.get(cacheKey);
+      const sameScopeHasData = !isBackgroundPoll && loadedScopeRef.current === scopeKey;
 
       try {
         if (!isBackgroundPoll) {
-          // A cached snapshot for this exact scope can paint immediately, so
-          // only surface the loading skeleton when we have nothing to show.
-          setIsSummaryLoading(!cached);
+          if (cached) {
+            setIsSummaryLoading(false);
+            setIsChartRefreshing(false);
+            setData(cached);
+          } else if (sameScopeHasData) {
+            // Same device & source, only the window changed: data.periods already
+            // carries KPI numbers, so keep DailyCostChart rendered with a subtle
+            // opacity transition instead of blanking to pulsing skeleton bars.
+            setIsSummaryLoading(false);
+            setIsChartRefreshing(true);
+          } else {
+            setIsSummaryLoading(true);
+            setIsChartRefreshing(false);
+          }
           setIsHydratingDetails(true);
-          if (cached) setData(cached);
         }
-        const summaryRes = await fetchStats(
-          {
-            device: selectedDevice,
-            source: selectedSource,
-            period: selectedWindow,
-            detail: "summary",
-          },
-          { signal: controller.signal }
-        );
-        if (seq !== requestSeqRef.current) return;
 
-        if (isBackgroundPoll) {
-          // Background polls skip both renders entirely when nothing changed.
-          const detailsRes = await fetchStats(
+        const summaryPromise = settlePromise(
+          fetchStats(
+            {
+              device: selectedDevice,
+              source: selectedSource,
+              period: selectedWindow,
+              detail: "summary",
+            },
+            { signal: controller.signal }
+          )
+        );
+        const detailsPromise = settlePromise(
+          fetchStats(
             {
               device: selectedDevice,
               source: selectedSource,
@@ -219,9 +258,24 @@ export function App() {
               detail: "details",
             },
             { signal: controller.signal }
-          );
+          )
+        );
+
+        if (isBackgroundPoll) {
+          // Background polls skip both renders entirely when nothing changed.
+          const [summaryOutcome, detailsOutcome] = await Promise.all([
+            summaryPromise,
+            detailsPromise,
+          ]);
           if (seq !== requestSeqRef.current) return;
+          if (!summaryOutcome.ok) throw summaryOutcome.error;
+          if (!detailsOutcome.ok) throw detailsOutcome.error;
+
+          const summaryRes = summaryOutcome.value;
+          const detailsRes = detailsOutcome.value;
+          loadedScopeRef.current = scopeKey;
           setIsSummaryLoading(false);
+          setIsChartRefreshing(false);
           setLoadError("");
           const signature = telemetrySignature(summaryRes, detailsRes);
           if (signature === pollSignatureRef.current) {
@@ -236,6 +290,12 @@ export function App() {
           return;
         }
 
+        const summaryOutcome = await summaryPromise;
+        if (seq !== requestSeqRef.current) return;
+        if (!summaryOutcome.ok) throw summaryOutcome.error;
+
+        const summaryRes = summaryOutcome.value;
+        loadedScopeRef.current = scopeKey;
         const preservePrevious = Boolean(cached);
         setData((prev) => {
           const previousModels = new Map(
@@ -257,18 +317,14 @@ export function App() {
           };
         });
         setIsSummaryLoading(false);
+        setIsChartRefreshing(false);
         setLoadError("");
 
-        const detailsRes = await fetchStats(
-          {
-            device: selectedDevice,
-            source: selectedSource,
-            period: selectedWindow,
-            detail: "details",
-          },
-          { signal: controller.signal }
-        );
+        const detailsOutcome = await detailsPromise;
         if (seq !== requestSeqRef.current) return;
+        if (!detailsOutcome.ok) throw detailsOutcome.error;
+
+        const detailsRes = detailsOutcome.value;
         // A successful details response is authoritative even when it is
         // empty: the selected window/source may have no usage.
         const hydrated = mergeHydrated(summaryRes, detailsRes);
@@ -282,52 +338,70 @@ export function App() {
         if (controller.signal.aborted) return;
         setLoadError(error instanceof Error ? error.message : String(error));
         setIsSummaryLoading(false);
+        setIsChartRefreshing(false);
         setIsHydratingDetails(false);
+      } finally {
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+          if (isBackgroundPoll) {
+            inFlightBackgroundRef.current = false;
+          } else {
+            inFlightForegroundRef.current = false;
+          }
+          scheduleNextPollRef.current();
+        }
       }
     },
     [selectedDevice, selectedSource, selectedWindow]
   );
 
-  // Initial & filter-change two-stage load
+  // Initial/scope-change foreground fetch + non-overlapping visibility-aware
+  // background polling scheduled 5000ms after the previous load settles.
   useEffect(() => {
-    loadTelemetry(false);
-  }, [loadTelemetry]);
-
-  // Visibility-aware 5-second background telemetry polling:
-  // pauses completely while the tab is hidden and refreshes immediately on return.
-  useEffect(() => {
-    let interval: ReturnType<typeof setInterval> | null = null;
-
-    const startPolling = () => {
-      if (interval !== null) return;
-      interval = setInterval(() => {
-        if (document.visibilityState !== "hidden") {
-          loadTelemetry(true);
-        }
-      }, 5000);
-    };
+    let active = true;
 
     const stopPolling = () => {
-      if (interval !== null) {
-        clearInterval(interval);
-        interval = null;
+      if (pollTimerRef.current !== null) {
+        clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
       }
     };
 
+    const runPollTick = () => {
+      pollTimerRef.current = null;
+      if (!active || document.visibilityState === "hidden") return;
+      if (inFlightForegroundRef.current || inFlightBackgroundRef.current) return;
+      void loadTelemetry(true);
+    };
+
+    const scheduleNextPoll = () => {
+      if (!active || document.visibilityState === "hidden") return;
+      if (inFlightForegroundRef.current || inFlightBackgroundRef.current) return;
+      if (pollTimerRef.current !== null) return;
+      pollTimerRef.current = setTimeout(runPollTick, POLL_INTERVAL_MS);
+    };
+
+    scheduleNextPollRef.current = scheduleNextPoll;
+
     const handleVisibilityChange = () => {
+      if (!active) return;
       if (document.visibilityState === "visible") {
-        loadTelemetry(true);
-        startPolling();
+        if (!inFlightForegroundRef.current && !inFlightBackgroundRef.current) {
+          stopPolling();
+          void loadTelemetry(true);
+          pollTimerRef.current = setTimeout(runPollTick, POLL_INTERVAL_MS);
+        }
       } else {
         stopPolling();
       }
     };
 
-    if (document.visibilityState !== "hidden") {
-      startPolling();
-    }
     document.addEventListener("visibilitychange", handleVisibilityChange);
+    void loadTelemetry(false);
+
     return () => {
+      active = false;
+      scheduleNextPollRef.current = () => undefined;
       stopPolling();
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
@@ -1049,6 +1123,7 @@ export function App() {
                 period={selectedWindow}
                 currency={currency}
                 loading={isSummaryLoading}
+                refreshing={isChartRefreshing}
               />
             </div>
             <div className="lg:col-span-5">
@@ -1099,7 +1174,9 @@ export function App() {
           }}
           currency={currency}
           onDataMutated={() => {
-            loadTelemetry(true);
+            statsCacheRef.current.clear();
+            pollSignatureRef.current = "";
+            void loadTelemetry(true, { force: true });
             refreshSources();
           }}
         />

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"ai-flight-dashboard/internal/calculator"
@@ -79,41 +80,72 @@ func BuildPeriodCosts(database *db.DB, deviceID string, source string) ([]model.
 // BuildStats constructs the dashboard stats response used by both the HTTP API
 // and the Wails desktop binding.
 func BuildStats(database *db.DB, calc *calculator.Calculator, deviceID string, source string, period string, isPaused bool) (*model.StatsResponse, error) {
+	return BuildStatsWithCache(nil, database, calc, deviceID, source, period, isPaused)
+}
+
+// BuildStatsWithCache constructs the full dashboard stats response while reusing
+// period-invariant slices (periods, 30-day heatmap/tool share, devices) cached in cache.
+func BuildStatsWithCache(cache *StatsCache, database *db.DB, calc *calculator.Calculator, deviceID string, source string, period string, isPaused bool) (*model.StatsResponse, error) {
 	now := time.Now().UTC()
 
 	deviceID = normalizeDeviceID(deviceID)
 	period = CanonicalPeriod(period)
 	since := PeriodSince(now, period)
 
-	periods, err := buildPeriodCosts(database, now, deviceID, source)
-	if err != nil {
-		return nil, err
+	var (
+		shared      sharedStatsValue
+		granularity string
+		dailyCosts  []model.DailyCostBucket
+		stats       []db.ModelStat
+		deviceInfos []model.DeviceInfo
+		projects    []model.ProjectStat
+		errShared   error
+		errDaily    error
+		errStats    error
+		errDevices  error
+		errProjects error
+	)
+
+	var wg sync.WaitGroup
+	wg.Add(5)
+	go func() {
+		defer wg.Done()
+		shared, errShared = getSharedSummary(cache, database, now, deviceID, source)
+	}()
+	go func() {
+		defer wg.Done()
+		granularity, dailyCosts, errDaily = buildDailyCosts(database, now, deviceID, source, period)
+	}()
+	go func() {
+		defer wg.Done()
+		stats, errStats = database.QueryStatsSince(since, deviceID, source)
+	}()
+	go func() {
+		defer wg.Done()
+		deviceInfos, errDevices = getDeviceInfos(cache, database)
+	}()
+	go func() {
+		defer wg.Done()
+		projects, errProjects = database.QueryProjectStatsSince(since, deviceID, source)
+	}()
+	wg.Wait()
+
+	for _, err := range []error{errShared, errDaily, errStats, errDevices, errProjects} {
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	charts, err := buildCharts(database, now, deviceID, source, period)
-	if err != nil {
-		return nil, err
-	}
-
-	stats, err := database.QueryStatsSince(since, deviceID, source)
-	if err != nil {
-		return nil, err
-	}
 	sources := buildSourcesFromModelStats(stats, calc)
 
-	deviceInfos, err := buildDeviceInfos(database)
-	if err != nil {
-		return nil, err
-	}
-
-	projects, err := database.QueryProjectStatsSince(since, deviceID, source)
-	if err != nil {
-		return nil, err
-	}
-
 	return &model.StatsResponse{
-		Periods:  periods,
-		Charts:   charts,
+		Periods: shared.Periods,
+		Charts: model.StatsCharts{
+			Granularity:     granularity,
+			DailyCosts:      dailyCosts,
+			CalendarHeatmap: shared.CalendarHeatmap,
+			ToolShare:       shared.ToolShare,
+		},
 		Sources:  sources,
 		Devices:  deviceInfos,
 		Projects: projects,
@@ -121,26 +153,56 @@ func BuildStats(database *db.DB, calc *calculator.Calculator, deviceID string, s
 	}, nil
 }
 
-func BuildStatsSummary(database *db.DB, _ *calculator.Calculator, deviceID string, source string, period string, isPaused bool) (*model.StatsResponse, error) {
+func BuildStatsSummary(database *db.DB, calc *calculator.Calculator, deviceID string, source string, period string, isPaused bool) (*model.StatsResponse, error) {
+	return BuildStatsSummaryWithCache(nil, database, calc, deviceID, source, period, isPaused)
+}
+
+// BuildStatsSummaryWithCache constructs the summary stats response while reusing
+// period-invariant slices (periods, 30-day heatmap/tool share, devices) cached in cache.
+func BuildStatsSummaryWithCache(cache *StatsCache, database *db.DB, _ *calculator.Calculator, deviceID string, source string, period string, isPaused bool) (*model.StatsResponse, error) {
 	now := time.Now().UTC()
 	deviceID = normalizeDeviceID(deviceID)
 	period = CanonicalPeriod(period)
 	since := PeriodSince(now, period)
 
-	periods, err := buildPeriodCosts(database, now, deviceID, source)
-	if err != nil {
-		return nil, err
+	var (
+		shared      sharedStatsValue
+		granularity string
+		dailyCosts  []model.DailyCostBucket
+		stats       []db.SourceTotalStat
+		deviceInfos []model.DeviceInfo
+		errShared   error
+		errDaily    error
+		errStats    error
+		errDevices  error
+	)
+
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		shared, errShared = getSharedSummary(cache, database, now, deviceID, source)
+	}()
+	go func() {
+		defer wg.Done()
+		granularity, dailyCosts, errDaily = buildDailyCosts(database, now, deviceID, source, period)
+	}()
+	go func() {
+		defer wg.Done()
+		stats, errStats = database.QuerySourceTotalsSince(since, deviceID, source)
+	}()
+	go func() {
+		defer wg.Done()
+		deviceInfos, errDevices = getDeviceInfos(cache, database)
+	}()
+	wg.Wait()
+
+	for _, err := range []error{errShared, errDaily, errStats, errDevices} {
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	charts, err := buildCharts(database, now, deviceID, source, period)
-	if err != nil {
-		return nil, err
-	}
-
-	stats, err := database.QuerySourceTotalsSince(since, deviceID, source)
-	if err != nil {
-		return nil, err
-	}
 	sources := make([]model.SourceStats, 0, len(stats))
 	for _, stat := range stats {
 		sources = append(sources, model.SourceStats{
@@ -158,14 +220,14 @@ func BuildStatsSummary(database *db.DB, _ *calculator.Calculator, deviceID strin
 		return cmp.Compare(a.Name, b.Name)
 	})
 
-	deviceInfos, err := buildDeviceInfos(database)
-	if err != nil {
-		return nil, err
-	}
-
 	return &model.StatsResponse{
-		Periods:  periods,
-		Charts:   charts,
+		Periods: shared.Periods,
+		Charts: model.StatsCharts{
+			Granularity:     granularity,
+			DailyCosts:      dailyCosts,
+			CalendarHeatmap: shared.CalendarHeatmap,
+			ToolShare:       shared.ToolShare,
+		},
 		Sources:  sources,
 		Devices:  deviceInfos,
 		IsPaused: isPaused,
@@ -177,22 +239,112 @@ func BuildStatsDetails(database *db.DB, calc *calculator.Calculator, deviceID st
 	period = CanonicalPeriod(period)
 	since := PeriodSince(time.Now().UTC(), period)
 
-	stats, err := database.QueryStatsSince(since, deviceID, source)
-	if err != nil {
-		return nil, err
-	}
-	sources := buildSourcesFromModelStats(stats, calc)
+	var (
+		stats       []db.ModelStat
+		projects    []model.ProjectStat
+		errStats    error
+		errProjects error
+	)
 
-	projects, err := database.QueryProjectStatsSince(since, deviceID, source)
-	if err != nil {
-		return nil, err
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		stats, errStats = database.QueryStatsSince(since, deviceID, source)
+	}()
+	go func() {
+		defer wg.Done()
+		projects, errProjects = database.QueryProjectStatsSince(since, deviceID, source)
+	}()
+	wg.Wait()
+
+	if errStats != nil {
+		return nil, errStats
 	}
+	if errProjects != nil {
+		return nil, errProjects
+	}
+
+	sources := buildSourcesFromModelStats(stats, calc)
 
 	return &model.StatsResponse{
 		Sources:  sources,
 		Projects: projects,
 		IsPaused: isPaused,
 	}, nil
+}
+
+func getSharedSummary(cache *StatsCache, database *db.DB, now time.Time, deviceID string, source string) (sharedStatsValue, error) {
+	build := func() (sharedStatsValue, error) {
+		return buildSharedSummary(database, now, deviceID, source)
+	}
+	if cache == nil {
+		return build()
+	}
+	return cache.getOrBuildShared(sharedStatsKey{DeviceID: deviceID, Source: source}, build)
+}
+
+func getDeviceInfos(cache *StatsCache, database *db.DB) ([]model.DeviceInfo, error) {
+	build := func() ([]model.DeviceInfo, error) {
+		return buildDeviceInfos(database)
+	}
+	if cache == nil {
+		return build()
+	}
+	return cache.getOrBuildDevices(build)
+}
+
+func buildSharedSummary(database *db.DB, now time.Time, deviceID string, source string) (sharedStatsValue, error) {
+	const chartDays = 30
+	today := startOfDay(now)
+	heatmapStart := today.AddDate(0, 0, -(chartDays - 1))
+	heatmapEnd := heatmapStart.AddDate(0, 0, chartDays)
+
+	var (
+		periods    []model.PeriodCost
+		heatmap    []model.CalendarHeatmapBucket
+		toolShare  []model.ToolShareBucket
+		errPeriods error
+		errHeatmap error
+		errShare   error
+	)
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		periods, errPeriods = buildPeriodCosts(database, now, deviceID, source)
+	}()
+	go func() {
+		defer wg.Done()
+		heatmap, errHeatmap = database.QueryCalendarHeatmapBuckets(heatmapStart, heatmapEnd, deviceID, source)
+	}()
+	go func() {
+		defer wg.Done()
+		toolShare, errShare = database.QueryToolShareBuckets(heatmapStart, heatmapEnd, deviceID, "")
+	}()
+	wg.Wait()
+
+	for _, err := range []error{errPeriods, errHeatmap, errShare} {
+		if err != nil {
+			return sharedStatsValue{}, err
+		}
+	}
+
+	return sharedStatsValue{
+		Periods:         periods,
+		CalendarHeatmap: fillCalendarHeatmap(heatmapStart, chartDays, heatmap),
+		ToolShare:       toolShare,
+	}, nil
+}
+
+func buildDailyCosts(database *db.DB, now time.Time, deviceID string, source string, period string) (string, []model.DailyCostBucket, error) {
+	granularity, start, end, count := chartWindow(now, period)
+	costBuckets, err := database.QueryDailyCostBuckets(start, end, granularity, deviceID, source)
+	if err != nil {
+		return "", nil, err
+	}
+	return granularity, fillCostBuckets(granularity, start, end, count, costBuckets), nil
 }
 
 func normalizeDeviceID(deviceID string) string {
@@ -232,38 +384,6 @@ func buildPeriodCosts(database *db.DB, now time.Time, deviceID string, source st
 		})
 	}
 	return periods, nil
-}
-
-func buildCharts(database *db.DB, now time.Time, deviceID string, source string, period string) (model.StatsCharts, error) {
-	granularity, start, end, count := chartWindow(now, period)
-
-	costBuckets, err := database.QueryDailyCostBuckets(start, end, granularity, deviceID, source)
-	if err != nil {
-		return model.StatsCharts{}, err
-	}
-
-	// The calendar heatmap and source-share donut keep their fixed 30-day
-	// window; they are activity overviews rather than window-scoped trends.
-	const chartDays = 30
-	today := startOfDay(now)
-	heatmapStart := today.AddDate(0, 0, -(chartDays - 1))
-	heatmapEnd := heatmapStart.AddDate(0, 0, chartDays)
-
-	heatmap, err := database.QueryCalendarHeatmapBuckets(heatmapStart, heatmapEnd, deviceID, source)
-	if err != nil {
-		return model.StatsCharts{}, err
-	}
-	toolShare, err := database.QueryToolShareBuckets(heatmapStart, heatmapEnd, deviceID, "")
-	if err != nil {
-		return model.StatsCharts{}, err
-	}
-
-	return model.StatsCharts{
-		Granularity:     granularity,
-		DailyCosts:      fillCostBuckets(granularity, start, end, count, costBuckets),
-		CalendarHeatmap: fillCalendarHeatmap(heatmapStart, chartDays, heatmap),
-		ToolShare:       toolShare,
-	}, nil
 }
 
 // chartWindow resolves the bucket granularity and range for a period. count is

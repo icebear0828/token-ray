@@ -1,12 +1,31 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { DollarSign, Laptop, Package, Radio, Sliders, X } from "lucide-react";
 import { CurrencyCode } from "../types/telemetry";
-import { ConfigDrawer } from "./drawers/ConfigDrawer";
-import { DevicesDrawer } from "./drawers/DevicesDrawer";
-import { LanDrawer } from "./drawers/LanDrawer";
-import { PluginsDrawer } from "./drawers/PluginsDrawer";
-import { PricingDrawer } from "./drawers/PricingDrawer";
+
+const ConfigDrawer = lazy(() =>
+  import("./drawers/ConfigDrawer").then((mod) => ({ default: mod.ConfigDrawer }))
+);
+const DevicesDrawer = lazy(() =>
+  import("./drawers/DevicesDrawer").then((mod) => ({ default: mod.DevicesDrawer }))
+);
+const LanDrawer = lazy(() =>
+  import("./drawers/LanDrawer").then((mod) => ({ default: mod.LanDrawer }))
+);
+const PluginsDrawer = lazy(() =>
+  import("./drawers/PluginsDrawer").then((mod) => ({ default: mod.PluginsDrawer }))
+);
+const PricingDrawer = lazy(() =>
+  import("./drawers/PricingDrawer").then((mod) => ({ default: mod.PricingDrawer }))
+);
+
+const DrawerBodySkeleton: React.FC = () => (
+  <div className="space-y-3" data-testid="drawer-loading-skeleton">
+    <div className="h-20 animate-pulse rounded-xl bg-slate-100 dark:bg-slate-800" />
+    <div className="h-24 animate-pulse rounded-xl bg-slate-100 dark:bg-slate-800" />
+    <div className="h-24 animate-pulse rounded-xl bg-slate-100 dark:bg-slate-800" />
+  </div>
+);
 
 export type DrawerType = "lan" | "devices" | "pricing" | "plugins" | "config" | null;
 
@@ -153,16 +172,18 @@ export const SlideOverDrawers: React.FC<SlideOverDrawersProps> = ({
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-6">
-          {renderedDrawer === "lan" && (
-            <LanDrawer currency={currency} onDataMutated={onDataMutated} />
-          )}
-          {renderedDrawer === "devices" && (
-            <DevicesDrawer currency={currency} onDataMutated={onDataMutated} />
-          )}
-          {renderedDrawer === "pricing" && <PricingDrawer onDataMutated={onDataMutated} />}
-          {renderedDrawer === "plugins" && <PluginsDrawer onDataMutated={onDataMutated} />}
-          {renderedDrawer === "config" && <ConfigDrawer onDataMutated={onDataMutated} />}
+        <div className="flex-1 overflow-y-auto p-6" data-drawer-scroll-container="true">
+          <Suspense fallback={<DrawerBodySkeleton />}>
+            {renderedDrawer === "lan" && (
+              <LanDrawer currency={currency} onDataMutated={onDataMutated} />
+            )}
+            {renderedDrawer === "devices" && (
+              <DevicesDrawer currency={currency} onDataMutated={onDataMutated} />
+            )}
+            {renderedDrawer === "pricing" && <PricingDrawer onDataMutated={onDataMutated} />}
+            {renderedDrawer === "plugins" && <PluginsDrawer onDataMutated={onDataMutated} />}
+            {renderedDrawer === "config" && <ConfigDrawer onDataMutated={onDataMutated} />}
+          </Suspense>
         </div>
       </aside>
     </div>

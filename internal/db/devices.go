@@ -8,9 +8,9 @@ import (
 	"time"
 )
 
-// QueryDevices returns a list of unique devices.
+// QueryDevices returns a list of unique active devices.
 func (d *DB) QueryDevices() ([]string, error) {
-	rows, err := d.conn.Query("SELECT DISTINCT device_id FROM usage_records WHERE " + activeUsagePredicate + " ORDER BY device_id")
+	rows, err := d.readConn.Query("SELECT DISTINCT device_id FROM usage_source_totals ORDER BY device_id")
 	if err != nil {
 		return nil, err
 	}
@@ -31,22 +31,19 @@ func (d *DB) QueryDevices() ([]string, error) {
 func (d *DB) QueryDeviceSummaries() ([]model.DeviceSummary, error) {
 	query := `
 		WITH device_ids AS (
-			SELECT DISTINCT device_id FROM usage_records WHERE ` + activeUsagePredicate + `
+			SELECT DISTINCT device_id FROM usage_source_totals
 			UNION
 			SELECT device_id FROM device_aliases
 		),
 		agg AS (
 			SELECT device_id,
-				COUNT(*) AS events,
+				SUM(events) AS events,
 				COALESCE(SUM(input_tokens), 0) AS input_tokens,
 				COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
 				COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
 				COALESCE(SUM(output_tokens), 0) AS output_tokens,
-				COALESCE(SUM(cost_usd), 0) AS total_cost,
-				MIN(log_timestamp) AS first_seen,
-				MAX(log_timestamp) AS last_seen
-			FROM usage_records
-			WHERE ` + activeUsagePredicate + `
+				COALESCE(SUM(cost_usd), 0) AS total_cost
+			FROM usage_source_totals
 			GROUP BY device_id
 		)
 		SELECT device_ids.device_id,
@@ -57,14 +54,22 @@ func (d *DB) QueryDeviceSummaries() ([]model.DeviceSummary, error) {
 			COALESCE(agg.cache_creation_tokens, 0),
 			COALESCE(agg.output_tokens, 0),
 			COALESCE(agg.total_cost, 0),
-			agg.first_seen,
-			agg.last_seen
+			(
+				SELECT log_timestamp FROM usage_records
+				WHERE ` + activeUsagePredicate + ` AND device_id = device_ids.device_id AND julianday(log_timestamp) IS NOT NULL
+				ORDER BY julianday(log_timestamp) ASC LIMIT 1
+			) AS first_seen,
+			(
+				SELECT log_timestamp FROM usage_records
+				WHERE ` + activeUsagePredicate + ` AND device_id = device_ids.device_id AND julianday(log_timestamp) IS NOT NULL
+				ORDER BY julianday(log_timestamp) DESC LIMIT 1
+			) AS last_seen
 		FROM device_ids
 		LEFT JOIN agg ON agg.device_id = device_ids.device_id
 		LEFT JOIN device_aliases ON device_aliases.device_id = device_ids.device_id
 		ORDER BY COALESCE(agg.total_cost, 0) DESC, device_ids.device_id
 	`
-	rows, err := d.conn.Query(query)
+	rows, err := d.readConn.Query(query)
 	if err != nil {
 		return nil, err
 	}
@@ -165,7 +170,7 @@ func (d *DB) DeleteDeviceAlias(deviceID string) (int64, error) {
 
 // GetDeviceAliases returns a map of deviceID to displayName.
 func (d *DB) GetDeviceAliases() (map[string]string, error) {
-	rows, err := d.conn.Query("SELECT device_id, display_name FROM device_aliases")
+	rows, err := d.readConn.Query("SELECT device_id, display_name FROM device_aliases")
 	if err != nil {
 		return nil, err
 	}
@@ -180,5 +185,3 @@ func (d *DB) GetDeviceAliases() (map[string]string, error) {
 	}
 	return aliases, rows.Err()
 }
-
-// RawExec executes a raw SQL statement. Exposed for testing only.

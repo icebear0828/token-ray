@@ -23,6 +23,18 @@ const (
 	defaultModelName       = "gemini-3.8-flash"
 )
 
+type trajectoryCacheKey struct {
+	port      int
+	cascadeID string
+}
+
+type trajectoryCacheEntry struct {
+	stepCount   int
+	status      string
+	gmCount     int64
+	lastFetched time.Time
+}
+
 type Scanner struct {
 	sink         source.Sink
 	LogDir       string
@@ -33,6 +45,8 @@ type Scanner struct {
 	mu           sync.Mutex
 	lastFull     time.Time
 	fullInterval time.Duration
+	discovery    portDiscovery
+	trajectories map[trajectoryCacheKey]trajectoryCacheEntry
 
 	metaMu        sync.Mutex
 	workspaces    map[string]string
@@ -75,49 +89,141 @@ func (s *Scanner) Scan() (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	offsets, hasOffsets := s.allOffsets()
+
 	total := 0
-	if n, err := s.scanTranscripts(); err == nil {
+	if n, err := s.scanTranscriptsWithOffsets(offsets, hasOffsets); err == nil {
 		total += n
 	}
 
-	ports := discoverPorts(s.LogDir)
+	ports := s.discovery.discover(s.LogDir)
+	s.pruneInactivePorts(ports)
 	if len(ports) == 0 {
 		return total, nil
 	}
 
 	workspaces := s.loadWorkspaces()
 	for _, ap := range ports {
-		summaries, err := getAllTrajectories(ap.Port)
+		n, err := s.scanPortTrajectories(ap.Port, workspaces, offsets)
 		if err != nil {
 			continue
 		}
-		for cascadeID := range summaries {
-			n, err := s.scanTrajectory(ap.Port, cascadeID, workspaces)
-			if err != nil {
-				continue
-			}
-			total += n
-		}
+		total += n
 	}
 	return total, nil
+}
+
+func (s *Scanner) pruneInactivePorts(ports []ActivePort) {
+	if len(s.trajectories) == 0 {
+		return
+	}
+	active := make(map[int]struct{}, len(ports))
+	for _, ap := range ports {
+		active[ap.Port] = struct{}{}
+	}
+	for k := range s.trajectories {
+		if _, ok := active[k.port]; !ok {
+			delete(s.trajectories, k)
+		}
+	}
+}
+
+func (s *Scanner) scanPortTrajectories(port int, workspaces map[string]string, offsets map[string]int64) (int, error) {
+	summaries, err := getAllTrajectories(port)
+	if err != nil {
+		return 0, err
+	}
+
+	// Prune cache entries for conversations no longer served by this port.
+	for k := range s.trajectories {
+		if k.port == port {
+			if _, ok := summaries[k.cascadeID]; !ok {
+				delete(s.trajectories, k)
+			}
+		}
+	}
+
+	now := time.Now()
+	interval := s.effectiveFullInterval()
+	total := 0
+
+	for cascadeID, summary := range summaries {
+		offsetKey := "agy:" + cascadeID + ":gmCount"
+		lastCount, err := s.offsetFor(offsets, offsetKey)
+		if err != nil {
+			lastCount = 0
+		}
+
+		key := trajectoryCacheKey{port: port, cascadeID: cascadeID}
+		if s.shouldSkipTrajectory(key, summary, lastCount, now, interval) {
+			continue
+		}
+
+		n, gmCount, err := s.scanTrajectoryWithOffset(port, cascadeID, lastCount, workspaces, offsets)
+		if err != nil {
+			continue
+		}
+		if s.trajectories == nil {
+			s.trajectories = make(map[trajectoryCacheKey]trajectoryCacheEntry)
+		}
+		s.trajectories[key] = trajectoryCacheEntry{
+			stepCount:   summary.StepCount,
+			status:      summary.Status,
+			gmCount:     gmCount,
+			lastFetched: now,
+		}
+		total += n
+	}
+	return total, nil
+}
+
+func (s *Scanner) shouldSkipTrajectory(key trajectoryCacheKey, summary TrajectorySummary, lastCount int64, now time.Time, interval time.Duration) bool {
+	cached, ok := s.trajectories[key]
+	if !ok {
+		return false
+	}
+	// If persisted offset dropped below our last observed gmCount (e.g. DB reset
+	// or switched sink), never skip.
+	if lastCount < cached.gmCount {
+		return false
+	}
+	if summary.StepCount > 0 {
+		if cached.stepCount != summary.StepCount || cached.status != summary.Status {
+			return false
+		}
+		if lastCount > 0 {
+			return true
+		}
+		// Idle conversation with 0 generator metadata: throttle full refetch.
+		return cached.gmCount == 0 && now.Sub(cached.lastFetched) < interval
+	}
+	// Server omitted StepCount (0): throttle unchanged trajectory fetches to fullInterval.
+	return cached.status == summary.Status && now.Sub(cached.lastFetched) < interval
 }
 
 func (s *Scanner) scanTrajectory(port int, cascadeID string, workspaces map[string]string) (int, error) {
 	offsetKey := "agy:" + cascadeID + ":gmCount"
 	lastCount, _ := s.sink.Offset(offsetKey)
+	n, _, err := s.scanTrajectoryWithOffset(port, cascadeID, lastCount, workspaces, nil)
+	return n, err
+}
+
+func (s *Scanner) scanTrajectoryWithOffset(port int, cascadeID string, lastCount int64, workspaces map[string]string, offsets map[string]int64) (int, int64, error) {
+	offsetKey := "agy:" + cascadeID + ":gmCount"
 
 	resp, err := getTrajectory(port, cascadeID)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 
 	gm := resp.Trajectory.GeneratorMetadata
-	if int64(len(gm)) <= lastCount {
-		return 0, nil
+	gmLen := int64(len(gm))
+	if gmLen <= lastCount {
+		return 0, gmLen, nil
 	}
 
 	project := watcher.ExtractProjectNameFromCWD(workspaces[cascadeID])
-	count := 0
+	usages := make([]model.TokenUsage, 0, len(gm)-int(lastCount))
 
 	for i := int(lastCount); i < len(gm); i++ {
 		cm := gm[i].ChatModel
@@ -141,7 +247,7 @@ func (s *Scanner) scanTrajectory(port int, cascadeID string, workspaces map[stri
 		ts := parseTimestamp(cm.ChatStartMetadata.CreatedAt)
 		uuid := fmt.Sprintf("agy:%s:%d", cascadeID, i)
 
-		u := model.TokenUsage{
+		usages = append(usages, model.TokenUsage{
 			Source:       antigravity.Source,
 			Model:        modelName,
 			Project:      project,
@@ -150,17 +256,48 @@ func (s *Scanner) scanTrajectory(port int, cascadeID string, workspaces map[stri
 			OutputTokens: output,
 			Timestamp:    ts,
 			UUID:         uuid,
-		}
-		if err := s.sink.Emit(u, "agy://"+cascadeID); err != nil {
-			continue
-		}
-		count++
+		})
 	}
 
-	if count > 0 || int64(len(gm)) > lastCount {
-		s.sink.SetOffset(offsetKey, int64(len(gm)))
+	count, err := s.emitAndSetOffset(usages, "agy://"+cascadeID, offsetKey, gmLen)
+	if err != nil {
+		return 0, gmLen, err
 	}
-	return count, nil
+	if offsets != nil {
+		offsets[offsetKey] = gmLen
+	}
+	return count, gmLen, nil
+}
+
+func (s *Scanner) emitAndSetOffset(usages []model.TokenUsage, filePath, offsetKey string, newOffset int64) (int, error) {
+	write := func(sink source.Sink) (int, error) {
+		count := 0
+		for _, u := range usages {
+			if err := sink.Emit(u, filePath); err != nil {
+				return count, err
+			}
+			count++
+		}
+		if err := sink.SetOffset(offsetKey, newOffset); err != nil {
+			return count, err
+		}
+		return count, nil
+	}
+
+	if runner, ok := s.sink.(source.TxRunner); ok {
+		var count int
+		err := runner.RunInTx(func(txSink source.Sink) error {
+			var err error
+			count, err = write(txSink)
+			return err
+		})
+		if err != nil {
+			return 0, err
+		}
+		return count, nil
+	}
+
+	return write(s.sink)
 }
 
 func (s *Scanner) loadWorkspaces() map[string]string {
@@ -263,21 +400,12 @@ func parseTimestamp(s string) time.Time {
 
 // ScanWithPort runs a scan against a specific port (for testing).
 func (s *Scanner) ScanWithPort(port int) (int, error) {
-	workspaces := s.loadWorkspaces()
-	summaries, err := getAllTrajectories(port)
-	if err != nil {
-		return 0, err
-	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	total := 0
-	for cascadeID := range summaries {
-		n, err := s.scanTrajectory(port, cascadeID, workspaces)
-		if err != nil {
-			continue
-		}
-		total += n
-	}
-	return total, nil
+	offsets, _ := s.allOffsets()
+	workspaces := s.loadWorkspaces()
+	return s.scanPortTrajectories(port, workspaces, offsets)
 }
 
 var modelChangeRe = regexp.MustCompile(`Model Selection` + "`" + ` from (?:None|[^\s` + "`" + `]+) to ([^` + "`" + `\r\n]+)`)
@@ -345,10 +473,11 @@ func readSignature(path string) (fileSignature, bool) {
 func (s *Scanner) ScanTranscripts() (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.scanTranscripts()
+	offsets, hasOffsets := s.allOffsets()
+	return s.scanTranscriptsWithOffsets(offsets, hasOffsets)
 }
 
-func (s *Scanner) scanTranscripts() (int, error) {
+func (s *Scanner) scanTranscriptsWithOffsets(offsets map[string]int64, hasOffsets bool) (int, error) {
 	if s.BrainDir == "" {
 		return 0, nil
 	}
@@ -359,7 +488,6 @@ func (s *Scanner) scanTranscripts() (int, error) {
 	workspaces := s.loadWorkspaces()
 	defaultModel := s.loadDefaultModel()
 
-	offsets, hasOffsets := s.allOffsets()
 	full := s.shouldFullScan()
 	if !hasOffsets {
 		full = true
@@ -431,26 +559,33 @@ func (s *Scanner) scanTranscriptPath(path, cascadeID string, size int64, workspa
 		return 0, nil
 	}
 
-	n, newOffset, err := s.scanTranscriptFile(path, cascadeID, lastOffset, defaultModel, workspaces)
+	usages, newOffset, err := parseTranscriptFile(path, cascadeID, lastOffset, defaultModel, workspaces)
 	if err != nil {
 		return 0, err
 	}
-	if newOffset > lastOffset {
-		if err := s.sink.SetOffset(offsetKey, newOffset); err != nil {
-			return n, err
-		}
-		if offsets != nil {
-			offsets[offsetKey] = newOffset
-		}
+	if newOffset <= lastOffset {
+		return 0, nil
+	}
+
+	n, err := s.emitAndSetOffset(usages, path, offsetKey, newOffset)
+	if err != nil {
+		return 0, err
+	}
+	if offsets != nil {
+		offsets[offsetKey] = newOffset
 	}
 	return n, nil
 }
 
-func (s *Scanner) shouldFullScan() bool {
-	interval := s.fullInterval
-	if interval <= 0 {
-		interval = time.Minute
+func (s *Scanner) effectiveFullInterval() time.Duration {
+	if s.fullInterval <= 0 {
+		return time.Minute
 	}
+	return s.fullInterval
+}
+
+func (s *Scanner) shouldFullScan() bool {
+	interval := s.effectiveFullInterval()
 	if s.lastFull.IsZero() || time.Since(s.lastFull) >= interval {
 		s.lastFull = time.Now()
 		return true
@@ -477,16 +612,16 @@ func (s *Scanner) offsetFor(offsets map[string]int64, key string) (int64, error)
 	return s.sink.Offset(key)
 }
 
-func (s *Scanner) scanTranscriptFile(path, cascadeID string, fromOffset int64, defaultModel string, workspaces map[string]string) (int, int64, error) {
+func parseTranscriptFile(path, cascadeID string, fromOffset int64, defaultModel string, workspaces map[string]string) ([]model.TokenUsage, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, fromOffset, err
+		return nil, fromOffset, err
 	}
 	defer f.Close()
 
 	if fromOffset > 0 {
 		if _, err := f.Seek(fromOffset, io.SeekStart); err != nil {
-			return 0, fromOffset, err
+			return nil, fromOffset, err
 		}
 	}
 
@@ -494,7 +629,7 @@ func (s *Scanner) scanTranscriptFile(path, cascadeID string, fromOffset int64, d
 	currentModel := defaultModel
 	reader := bufio.NewReader(f)
 	currentOffset := fromOffset
-	inserted := 0
+	var usages []model.TokenUsage
 
 	for {
 		line, readErr := reader.ReadBytes('\n')
@@ -516,7 +651,7 @@ func (s *Scanner) scanTranscriptFile(path, cascadeID string, fromOffset int64, d
 					ts := parseTimestamp(entry.CreatedAt)
 					uuid := fmt.Sprintf("agy:%s:%d", cascadeID, entry.StepIndex)
 
-					u := model.TokenUsage{
+					usages = append(usages, model.TokenUsage{
 						Source:       antigravity.Source,
 						Model:        currentModel,
 						Project:      project,
@@ -525,10 +660,7 @@ func (s *Scanner) scanTranscriptFile(path, cascadeID string, fromOffset int64, d
 						OutputTokens: output,
 						Timestamp:    ts,
 						UUID:         uuid,
-					}
-					if err := s.sink.Emit(u, path); err == nil {
-						inserted++
-					}
+					})
 				}
 			}
 			currentOffset += lineLen
@@ -537,6 +669,5 @@ func (s *Scanner) scanTranscriptFile(path, cascadeID string, fromOffset int64, d
 			break
 		}
 	}
-	return inserted, currentOffset, nil
+	return usages, currentOffset, nil
 }
-

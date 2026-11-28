@@ -8,8 +8,10 @@ import (
 )
 
 const logTimestampLayout = "2006-01-02T15:04:05.000000000Z"
+const hourBucketLayout = "2006-01-02 15"
 const activeUsagePredicate = "COALESCE(superseded, 0) = 0"
-const sourceTotalsSummaryMigrationKey = "migration:source-totals-summary-v2"
+const sourceTotalsSummaryMigrationKey = "migration:source-totals-summary-v3"
+const hourlyTotalsSummaryMigrationKey = "migration:hourly-totals-summary-v1"
 
 var errInvalidLogTimestamp = errors.New("invalid log timestamp")
 
@@ -59,8 +61,27 @@ func initSchema(conn *sql.DB) error {
 		cached_tokens INTEGER NOT NULL,
 		cache_creation_tokens INTEGER NOT NULL,
 		output_tokens INTEGER NOT NULL,
+		timed_output_tokens INTEGER NOT NULL DEFAULT 0,
+		duration_ms INTEGER NOT NULL DEFAULT 0,
+		timed_events INTEGER NOT NULL DEFAULT 0,
 		cost_usd REAL NOT NULL,
 		PRIMARY KEY (device_id, source)
+	);
+
+	CREATE TABLE IF NOT EXISTS usage_hourly_totals (
+		hour_bucket TEXT NOT NULL,
+		device_id TEXT NOT NULL,
+		source TEXT NOT NULL,
+		events INTEGER NOT NULL,
+		input_tokens INTEGER NOT NULL,
+		cached_tokens INTEGER NOT NULL,
+		cache_creation_tokens INTEGER NOT NULL,
+		output_tokens INTEGER NOT NULL,
+		timed_output_tokens INTEGER NOT NULL DEFAULT 0,
+		duration_ms INTEGER NOT NULL DEFAULT 0,
+		timed_events INTEGER NOT NULL DEFAULT 0,
+		cost_usd REAL NOT NULL,
+		PRIMARY KEY (hour_bucket, device_id, source)
 	);
 	`
 	_, err := conn.Exec(schema)
@@ -79,13 +100,18 @@ func initSchema(conn *sql.DB) error {
 		"ALTER TABLE usage_records ADD COLUMN updated_at DATETIME",
 		"ALTER TABLE usage_records ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE usage_records ADD COLUMN timed_output_tokens INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE usage_source_totals ADD COLUMN timed_output_tokens INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE usage_source_totals ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE usage_source_totals ADD COLUMN timed_events INTEGER NOT NULL DEFAULT 0",
 	} {
 		if err := execMigration(conn, stmt, true); err != nil {
 			return err
 		}
 	}
+	if err := ensureUpdatedAtBackfill(conn); err != nil {
+		return err
+	}
 	for _, stmt := range []string{
-		"UPDATE usage_records SET updated_at = COALESCE(timestamp, log_timestamp, CURRENT_TIMESTAMP) WHERE updated_at IS NULL OR updated_at = ''",
 		"DROP INDEX IF EXISTS idx_usage_uuid",
 		"CREATE INDEX IF NOT EXISTS idx_usage_log_ts ON usage_records(log_timestamp)",
 		"CREATE INDEX IF NOT EXISTS idx_usage_device ON usage_records(device_id)",
@@ -112,9 +138,31 @@ func initSchema(conn *sql.DB) error {
 	if err := ensureSourceTotalsSummary(conn); err != nil {
 		return err
 	}
+	if err := ensureHourlyTotalsSummary(conn); err != nil {
+		return err
+	}
 
 	return nil
 }
+
+func ensureUpdatedAtBackfill(conn *sql.DB) error {
+	const migrationKey = "migration:backfill-updated-at-v1"
+	var done int64
+	err := conn.QueryRow("SELECT byte_offset FROM scan_offsets WHERE file_path = ?", migrationKey).Scan(&done)
+	if err == nil && done == 1 {
+		return nil
+	}
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if _, err := conn.Exec("UPDATE usage_records SET updated_at = COALESCE(timestamp, log_timestamp, CURRENT_TIMESTAMP) WHERE updated_at IS NULL OR updated_at = ''"); err != nil {
+		return err
+	}
+	_, err = conn.Exec(`INSERT INTO scan_offsets (file_path, byte_offset) VALUES (?, 1)
+	ON CONFLICT(file_path) DO UPDATE SET byte_offset = excluded.byte_offset`, migrationKey)
+	return err
+}
+
 func execMigration(conn *sql.DB, stmt string, ignoreDuplicateColumn bool) error {
 	_, err := conn.Exec(stmt)
 	if err == nil {
@@ -125,6 +173,7 @@ func execMigration(conn *sql.DB, stmt string, ignoreDuplicateColumn bool) error 
 	}
 	return err
 }
+
 func ensurePartialDedupIndex(conn *sql.DB) error {
 	const migrationKey = "migration:partial-dedup-index-v2"
 	var done int64
@@ -145,9 +194,20 @@ func ensurePartialDedupIndex(conn *sql.DB) error {
 	ON CONFLICT(file_path) DO UPDATE SET byte_offset = excluded.byte_offset`, migrationKey)
 	return err
 }
+
 func formatLogTimestamp(ts time.Time) string {
 	return ts.UTC().Format(logTimestampLayout)
 }
+
+func formatHourBucket(ts time.Time) string {
+	return ts.UTC().Format(hourBucketLayout)
+}
+
+func isHourAligned(ts time.Time) bool {
+	u := ts.UTC()
+	return u.Equal(u.Truncate(time.Hour))
+}
+
 func parseLogTimestamp(value string) (time.Time, error) {
 	for _, layout := range []string{
 		logTimestampLayout,
@@ -162,5 +222,3 @@ func parseLogTimestamp(value string) (time.Time, error) {
 	}
 	return time.Time{}, errInvalidLogTimestamp
 }
-
-// GetOffset returns the last scanned byte offset for a file. Returns 0 if not found.

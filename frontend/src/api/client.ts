@@ -33,6 +33,7 @@ const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" ? (value as Record<string, unknown>) : {};
 
 const ETAG_CACHE_LIMIT = 64;
+const REQUEST_TIMEOUT_MS = 20_000;
 
 interface EtagCacheEntry {
   etag: string;
@@ -53,7 +54,7 @@ const rememberEtag = (url: string, etag: string, payload: unknown): void => {
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   const externalSignal = init?.signal;
   const abortFromExternal = () => controller.abort();
   if (externalSignal) {

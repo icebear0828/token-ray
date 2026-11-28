@@ -12,14 +12,24 @@ import (
 // persistence, and change notification so sources never need to know about
 // the database or pricing.
 type DBSink struct {
-	db       *db.DB
-	calc     *calculator.Calculator
-	deviceID string
-	notify   func(model.TokenUsage)
+	db            *db.DB
+	calc          *calculator.Calculator
+	deviceID      string
+	notify        func(model.TokenUsage)
+	onBatchCommit func(count int)
 }
 
 func NewDBSink(database *db.DB, calc *calculator.Calculator, deviceID string, notify func(model.TokenUsage)) *DBSink {
 	return &DBSink{db: database, calc: calc, deviceID: deviceID, notify: notify}
+}
+
+// SetOnBatchCommit registers a callback invoked once per committed write batch
+// (once per direct Emit or Supersede with affected rows, and once per RunInTx
+// that commits at least one emitted or superseded record). It fires before any
+// per-usage notify callbacks so caches invalidated here are already stale when
+// downstream subscribers wake up.
+func (s *DBSink) SetOnBatchCommit(fn func(count int)) {
+	s.onBatchCommit = fn
 }
 
 func (s *DBSink) DeviceID() string { return s.deviceID }
@@ -33,6 +43,9 @@ func (s *DBSink) Emit(u model.TokenUsage, filePath string) error {
 	cost, _ := s.calc.CalculateCost(u.Model, u.InputTokens, u.CachedTokens, u.CacheCreationTokens, u.OutputTokens)
 	if err := s.db.InsertUsageWithTime(u, cost, ts, filePath, s.deviceID); err != nil {
 		return err
+	}
+	if s.onBatchCommit != nil {
+		s.onBatchCommit(1)
 	}
 	if s.notify != nil {
 		s.notify(u)
@@ -49,7 +62,14 @@ func (s *DBSink) SetOffset(key string, offset int64) error {
 }
 
 func (s *DBSink) Supersede(source, filePath, deviceID, uuidPrefix string) (int64, error) {
-	return s.db.SupersedeUsageBySourceFilePathDeviceUUIDPrefix(source, filePath, deviceID, uuidPrefix)
+	n, err := s.db.SupersedeUsageBySourceFilePathDeviceUUIDPrefix(source, filePath, deviceID, uuidPrefix)
+	if err != nil {
+		return n, err
+	}
+	if n > 0 && s.onBatchCommit != nil {
+		s.onBatchCommit(int(n))
+	}
+	return n, nil
 }
 
 // KnownUsageByFile returns the usage rows already stored for a file, keyed by
@@ -76,16 +96,21 @@ func (s *DBSink) UpsertKnownDir(dir string) error {
 // subscribers never observe rolled-back rows.
 func (s *DBSink) RunInTx(fn func(Sink) error) error {
 	var pending []model.TokenUsage
+	var superseded int64
 	err := s.db.RunInTx(func(tx *db.Tx) error {
 		return fn(&txSink{
-			tx:       tx,
-			calc:     s.calc,
-			deviceID: s.deviceID,
-			notify:   func(u model.TokenUsage) { pending = append(pending, u) },
+			tx:          tx,
+			calc:        s.calc,
+			deviceID:    s.deviceID,
+			notify:      func(u model.TokenUsage) { pending = append(pending, u) },
+			onSupersede: func(n int64) { superseded += n },
 		})
 	})
 	if err != nil {
 		return err
+	}
+	if total := len(pending) + int(superseded); total > 0 && s.onBatchCommit != nil {
+		s.onBatchCommit(total)
 	}
 	if s.notify != nil {
 		for _, u := range pending {
@@ -97,10 +122,11 @@ func (s *DBSink) RunInTx(fn func(Sink) error) error {
 
 // txSink is the transactional counterpart of DBSink handed to TxRunner callers.
 type txSink struct {
-	tx       *db.Tx
-	calc     *calculator.Calculator
-	deviceID string
-	notify   func(model.TokenUsage)
+	tx          *db.Tx
+	calc        *calculator.Calculator
+	deviceID    string
+	notify      func(model.TokenUsage)
+	onSupersede func(int64)
 }
 
 func (s *txSink) DeviceID() string { return s.deviceID }
@@ -130,7 +156,14 @@ func (s *txSink) SetOffset(key string, offset int64) error {
 }
 
 func (s *txSink) Supersede(source, filePath, deviceID, uuidPrefix string) (int64, error) {
-	return s.tx.SupersedeUsageBySourceFilePathDeviceUUIDPrefix(source, filePath, deviceID, uuidPrefix)
+	n, err := s.tx.SupersedeUsageBySourceFilePathDeviceUUIDPrefix(source, filePath, deviceID, uuidPrefix)
+	if err != nil {
+		return n, err
+	}
+	if n > 0 && s.onSupersede != nil {
+		s.onSupersede(n)
+	}
+	return n, nil
 }
 
 func (s *txSink) KnownFiles() ([]string, error) {

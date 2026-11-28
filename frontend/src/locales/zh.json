@@ -131,6 +131,7 @@
     "empty_models": "当前筛选条件下暂无模型调用记录",
     "empty_projects": "当前筛选条件下暂无项目工作目录记录",
     "search_placeholder": "过滤模型或项目...",
+    "load_more": "加载更多 +{{step}} (剩余 {{remaining}})",
     "show_all": "展开全部 ({{count}})",
     "show_less": "收起至前 {{count}} 项",
     "showing_cap": "已显示前 {{shown}} / 共 {{total}} 项"
@@ -191,6 +192,10 @@
     "add_model": "新增模型",
     "model_placeholder": "输入模型标识，如 claude-sonnet-5",
     "add_btn": "添加",
+    "search_placeholder": "搜索模型...",
+    "showing_count": "已显示 {{shown}} / 共 {{total}} 个模型",
+    "load_more": "显示更多 (+{{step}}，剩余 {{remaining}} 项)",
+    "no_matches": "未找到匹配的模型",
     "no_entries": "暂无模型单价记录",
     "remove": "移除"
   },

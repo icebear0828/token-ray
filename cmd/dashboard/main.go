@@ -296,7 +296,6 @@ func main() {
 	}
 
 	sink := source.NewDBSink(database, calc, *deviceID, func(u model.TokenUsage) {
-		statsCache.Clear()
 		select {
 		case w.UsageChan <- u:
 		default:
@@ -305,6 +304,9 @@ func main() {
 		case w.BroadcastChan <- u:
 		default:
 		}
+	})
+	sink.SetOnBatchCommit(func(int) {
+		statsCache.Clear()
 	})
 	pluginController := plugin.NewController(pluginManager, registry, w, sink)
 

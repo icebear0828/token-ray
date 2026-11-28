@@ -18,13 +18,53 @@ type StatsCacheKey struct {
 	IsPaused bool
 }
 
+type sharedStatsKey struct {
+	DeviceID string
+	Source   string
+}
+
+type sharedStatsValue struct {
+	Periods         []model.PeriodCost
+	CalendarHeatmap []model.CalendarHeatmapBucket
+	ToolShare       []model.ToolShareBucket
+}
+
+type sharedStatsEntry struct {
+	value     sharedStatsValue
+	expiresAt time.Time
+}
+
+type sharedStatsFlight struct {
+	done  chan struct{}
+	gen   uint64
+	value sharedStatsValue
+	err   error
+}
+
+type devicesCacheEntry struct {
+	valid     bool
+	devices   []model.DeviceInfo
+	expiresAt time.Time
+}
+
+type devicesCacheFlight struct {
+	done    chan struct{}
+	gen     uint64
+	devices []model.DeviceInfo
+	err     error
+}
+
 type StatsCache struct {
-	ttl        time.Duration
-	now        func() time.Time
-	mu         sync.Mutex
-	generation uint64
-	entries    map[StatsCacheKey]statsCacheEntry
-	flights    map[StatsCacheKey]*statsCacheFlight
+	ttl           time.Duration
+	now           func() time.Time
+	mu            sync.Mutex
+	generation    uint64
+	entries       map[StatsCacheKey]statsCacheEntry
+	flights       map[StatsCacheKey]*statsCacheFlight
+	sharedEntries map[sharedStatsKey]sharedStatsEntry
+	sharedFlights map[sharedStatsKey]*sharedStatsFlight
+	devicesEntry  devicesCacheEntry
+	devicesFlight *devicesCacheFlight
 }
 
 type statsCacheEntry struct {
@@ -49,10 +89,12 @@ func NewStatsCache(ttl time.Duration) *StatsCache {
 
 func NewStatsCacheWithClock(ttl time.Duration, now func() time.Time) *StatsCache {
 	return &StatsCache{
-		ttl:     ttl,
-		now:     now,
-		entries: make(map[StatsCacheKey]statsCacheEntry),
-		flights: make(map[StatsCacheKey]*statsCacheFlight),
+		ttl:           ttl,
+		now:           now,
+		entries:       make(map[StatsCacheKey]statsCacheEntry),
+		flights:       make(map[StatsCacheKey]*statsCacheFlight),
+		sharedEntries: make(map[sharedStatsKey]sharedStatsEntry),
+		sharedFlights: make(map[sharedStatsKey]*sharedStatsFlight),
 	}
 }
 
@@ -183,6 +225,91 @@ func (c *StatsCache) GetJSON(key StatsCacheKey, build func() (*model.StatsRespon
 	return raw, etag, nil
 }
 
+func (c *StatsCache) getOrBuildShared(key sharedStatsKey, build func() (sharedStatsValue, error)) (sharedStatsValue, error) {
+	if c == nil || c.ttl <= 0 {
+		val, err := build()
+		return cloneSharedStatsValue(val), err
+	}
+
+	now := c.now()
+	c.mu.Lock()
+	if entry, ok := c.sharedEntries[key]; ok && now.Before(entry.expiresAt) {
+		val := cloneSharedStatsValue(entry.value)
+		c.mu.Unlock()
+		return val, nil
+	}
+	if flight, ok := c.sharedFlights[key]; ok {
+		c.mu.Unlock()
+		<-flight.done
+		return cloneSharedStatsValue(flight.value), flight.err
+	}
+	flight := &sharedStatsFlight{done: make(chan struct{}), gen: c.generation}
+	c.sharedFlights[key] = flight
+	c.mu.Unlock()
+
+	val, err := build()
+	cloned := cloneSharedStatsValue(val)
+
+	c.mu.Lock()
+	if err == nil && c.generation == flight.gen {
+		c.sharedEntries[key] = sharedStatsEntry{
+			value:     cloneSharedStatsValue(cloned),
+			expiresAt: c.now().Add(c.ttl),
+		}
+	}
+	flight.value = cloned
+	flight.err = err
+	delete(c.sharedFlights, key)
+	close(flight.done)
+	c.mu.Unlock()
+
+	return cloneSharedStatsValue(cloned), err
+}
+
+func (c *StatsCache) getOrBuildDevices(build func() ([]model.DeviceInfo, error)) ([]model.DeviceInfo, error) {
+	if c == nil || c.ttl <= 0 {
+		devices, err := build()
+		return append([]model.DeviceInfo(nil), devices...), err
+	}
+
+	now := c.now()
+	c.mu.Lock()
+	if c.devicesEntry.valid && now.Before(c.devicesEntry.expiresAt) {
+		devices := append([]model.DeviceInfo(nil), c.devicesEntry.devices...)
+		c.mu.Unlock()
+		return devices, nil
+	}
+	if flight := c.devicesFlight; flight != nil {
+		c.mu.Unlock()
+		<-flight.done
+		return append([]model.DeviceInfo(nil), flight.devices...), flight.err
+	}
+	flight := &devicesCacheFlight{done: make(chan struct{}), gen: c.generation}
+	c.devicesFlight = flight
+	c.mu.Unlock()
+
+	devices, err := build()
+	cloned := append([]model.DeviceInfo(nil), devices...)
+
+	c.mu.Lock()
+	if err == nil && c.generation == flight.gen {
+		c.devicesEntry = devicesCacheEntry{
+			valid:     true,
+			devices:   append([]model.DeviceInfo(nil), cloned...),
+			expiresAt: c.now().Add(c.ttl),
+		}
+	}
+	flight.devices = cloned
+	flight.err = err
+	if c.devicesFlight == flight {
+		c.devicesFlight = nil
+	}
+	close(flight.done)
+	c.mu.Unlock()
+
+	return append([]model.DeviceInfo(nil), cloned...), err
+}
+
 func marshalStatsJSON(stats *model.StatsResponse) ([]byte, string, error) {
 	raw, err := json.Marshal(stats)
 	if err != nil {
@@ -204,6 +331,16 @@ func (c *StatsCache) Clear() {
 	defer c.mu.Unlock()
 	c.generation++
 	c.entries = make(map[StatsCacheKey]statsCacheEntry)
+	c.sharedEntries = make(map[sharedStatsKey]sharedStatsEntry)
+	c.devicesEntry = devicesCacheEntry{}
+}
+
+func cloneSharedStatsValue(val sharedStatsValue) sharedStatsValue {
+	return sharedStatsValue{
+		Periods:         append([]model.PeriodCost(nil), val.Periods...),
+		CalendarHeatmap: append([]model.CalendarHeatmapBucket(nil), val.CalendarHeatmap...),
+		ToolShare:       append([]model.ToolShareBucket(nil), val.ToolShare...),
+	}
 }
 
 func cloneStatsResponse(stats *model.StatsResponse) *model.StatsResponse {

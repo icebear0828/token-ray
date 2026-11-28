@@ -132,6 +132,7 @@ func parsePortFromLog(path string) int {
 func (s *Scanner) unscannedConversations() []string {
 	var unscanned []string
 	seen := make(map[string]bool)
+	offsets, _ := s.allOffsets()
 
 	home, _ := os.UserHomeDir()
 	convDirs := []string{
@@ -154,7 +155,7 @@ func (s *Scanner) unscannedConversations() []string {
 			}
 			seen[convID] = true
 			offsetKey := "agy:" + convID + ":gmCount"
-			count, _ := s.sink.Offset(offsetKey)
+			count, _ := s.offsetFor(offsets, offsetKey)
 			if count == 0 {
 				unscanned = append(unscanned, convID)
 			}

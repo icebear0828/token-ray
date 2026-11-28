@@ -32,7 +32,7 @@ func (d *DB) ExportCSV(w io.Writer, deviceID string) (int, error) {
 	}
 	query += " ORDER BY julianday(log_timestamp), id"
 
-	rows, err := d.conn.Query(query, args...)
+	rows, err := d.readConn.Query(query, args...)
 	if err != nil {
 		return 0, err
 	}

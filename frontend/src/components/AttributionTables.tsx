@@ -1,4 +1,4 @@
-import React, { useDeferredValue, useMemo, useState } from "react";
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChevronDown, ChevronsUpDown, ChevronUp, FolderGit2, Search } from "lucide-react";
 import { CurrencyCode, ModelStats, ProjectStat, SourceStats } from "../types/telemetry";
@@ -15,6 +15,7 @@ import {
 import { SourceBadge } from "./SourceBadge";
 
 const PAGE_SIZE = 25;
+const PAGE_STEP = 50;
 
 type ToolbarSortKey = "cost" | "tokens" | "cache" | "speed";
 type ModelSortKey =
@@ -105,8 +106,17 @@ export const AttributionTables = React.memo(function AttributionTables({
   const [modelSortDir, setModelSortDir] = useState<SortDir>("desc");
   const [projectSortKey, setProjectSortKey] = useState<ProjectSortKey>("cost");
   const [projectSortDir, setProjectSortDir] = useState<SortDir>("desc");
-  const [showAllModels, setShowAllModels] = useState(false);
-  const [showAllProjects, setShowAllProjects] = useState(false);
+  const [visibleModelCount, setVisibleModelCount] = useState<number>(PAGE_SIZE);
+  const [visibleProjectCount, setVisibleProjectCount] = useState<number>(PAGE_SIZE);
+  const modelsScrollRef = useRef<HTMLDivElement | null>(null);
+  const modelsSentinelRef = useRef<HTMLDivElement | null>(null);
+  const projectsScrollRef = useRef<HTMLDivElement | null>(null);
+  const projectsSentinelRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setVisibleModelCount(PAGE_SIZE);
+    setVisibleProjectCount(PAGE_SIZE);
+  }, [deferredQuery, windowLabel]);
 
   const handleToolbarSort = (key: ToolbarSortKey) => {
     setToolbarSort(key);
@@ -248,8 +258,58 @@ export const AttributionTables = React.memo(function AttributionTables({
     [projects]
   );
 
-  const visibleModels = showAllModels ? flattenedModels : flattenedModels.slice(0, PAGE_SIZE);
-  const visibleProjects = showAllProjects ? filteredProjects : filteredProjects.slice(0, PAGE_SIZE);
+  const visibleModels = useMemo(
+    () => flattenedModels.slice(0, visibleModelCount),
+    [flattenedModels, visibleModelCount]
+  );
+  const visibleProjects = useMemo(
+    () => filteredProjects.slice(0, visibleProjectCount),
+    [filteredProjects, visibleProjectCount]
+  );
+
+  const remainingModels = Math.max(0, flattenedModels.length - visibleModels.length);
+  const remainingProjects = Math.max(0, filteredProjects.length - visibleProjects.length);
+
+  useEffect(() => {
+    const sentinel = modelsSentinelRef.current;
+    const root = modelsScrollRef.current;
+    if (!sentinel || !root || remainingModels <= 0 || typeof IntersectionObserver === "undefined") {
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisibleModelCount((prev) => Math.min(flattenedModels.length, prev + PAGE_STEP));
+        }
+      },
+      { root, threshold: 0.1 }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [remainingModels, flattenedModels.length]);
+
+  useEffect(() => {
+    const sentinel = projectsSentinelRef.current;
+    const root = projectsScrollRef.current;
+    if (
+      !sentinel ||
+      !root ||
+      remainingProjects <= 0 ||
+      typeof IntersectionObserver === "undefined"
+    ) {
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisibleProjectCount((prev) => Math.min(filteredProjects.length, prev + PAGE_STEP));
+        }
+      },
+      { root, threshold: 0.1 }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [remainingProjects, filteredProjects.length]);
 
   return (
     <div className="space-y-6">
@@ -310,7 +370,7 @@ export const AttributionTables = React.memo(function AttributionTables({
           </span>
         </div>
 
-        <div className="max-h-[580px] overflow-auto">
+        <div ref={modelsScrollRef} className="max-h-[580px] overflow-auto">
           <table className="w-full border-collapse text-left text-xs">
             <thead>
               <tr className="border-b border-slate-100 bg-slate-50/95 text-[10px] font-semibold tracking-wider text-slate-400 uppercase dark:border-slate-800 dark:bg-slate-900/95 dark:text-slate-500">
@@ -624,25 +684,49 @@ export const AttributionTables = React.memo(function AttributionTables({
               )}
             </tbody>
           </table>
+          {remainingModels > 0 && (
+            <div ref={modelsSentinelRef} className="h-1 w-full" aria-hidden="true" />
+          )}
         </div>
 
         {flattenedModels.length > PAGE_SIZE && (
-          <div className="flex items-center justify-between border-t border-slate-100 bg-slate-50/60 px-5 py-2.5 text-xs dark:border-slate-800 dark:bg-slate-900/70">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/60 px-5 py-2.5 text-xs dark:border-slate-800 dark:bg-slate-900/70">
             <span className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400">
               {t("tables.showing_cap", {
                 shown: visibleModels.length,
                 total: flattenedModels.length,
               })}
             </span>
-            <button
-              type="button"
-              onClick={() => setShowAllModels((prev) => !prev)}
-              className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-            >
-              {showAllModels
-                ? t("tables.show_less", { count: PAGE_SIZE })
-                : t("tables.show_all", { count: flattenedModels.length })}
-            </button>
+            <div className="flex items-center gap-2">
+              {visibleModels.length > PAGE_SIZE && (
+                <button
+                  type="button"
+                  onClick={() => setVisibleModelCount(PAGE_SIZE)}
+                  className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  {t("tables.show_less", { count: PAGE_SIZE })}
+                </button>
+              )}
+              {remainingModels > 0 && (
+                <button
+                  type="button"
+                  data-testid="models-load-more"
+                  onClick={() =>
+                    setVisibleModelCount((prev) =>
+                      Math.min(flattenedModels.length, prev + PAGE_STEP)
+                    )
+                  }
+                  className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  {remainingModels <= PAGE_STEP
+                    ? t("tables.show_all", { count: flattenedModels.length })
+                    : t("tables.load_more", {
+                        step: Math.min(PAGE_STEP, remainingModels),
+                        remaining: remainingModels,
+                      })}
+                </button>
+              )}
+            </div>
           </div>
         )}
       </section>
@@ -663,7 +747,7 @@ export const AttributionTables = React.memo(function AttributionTables({
           </span>
         </div>
 
-        <div className="max-h-[580px] overflow-auto">
+        <div ref={projectsScrollRef} className="max-h-[580px] overflow-auto">
           <table className="w-full border-collapse text-left text-xs">
             <thead>
               <tr className="border-b border-slate-100 bg-slate-50/95 text-[10px] font-semibold tracking-wider text-slate-400 uppercase dark:border-slate-800 dark:bg-slate-900/95 dark:text-slate-500">
@@ -917,25 +1001,49 @@ export const AttributionTables = React.memo(function AttributionTables({
               )}
             </tbody>
           </table>
+          {remainingProjects > 0 && (
+            <div ref={projectsSentinelRef} className="h-1 w-full" aria-hidden="true" />
+          )}
         </div>
 
         {filteredProjects.length > PAGE_SIZE && (
-          <div className="flex items-center justify-between border-t border-slate-100 bg-slate-50/60 px-5 py-2.5 text-xs dark:border-slate-800 dark:bg-slate-900/70">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/60 px-5 py-2.5 text-xs dark:border-slate-800 dark:bg-slate-900/70">
             <span className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400">
               {t("tables.showing_cap", {
                 shown: visibleProjects.length,
                 total: filteredProjects.length,
               })}
             </span>
-            <button
-              type="button"
-              onClick={() => setShowAllProjects((prev) => !prev)}
-              className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-            >
-              {showAllProjects
-                ? t("tables.show_less", { count: PAGE_SIZE })
-                : t("tables.show_all", { count: filteredProjects.length })}
-            </button>
+            <div className="flex items-center gap-2">
+              {visibleProjects.length > PAGE_SIZE && (
+                <button
+                  type="button"
+                  onClick={() => setVisibleProjectCount(PAGE_SIZE)}
+                  className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  {t("tables.show_less", { count: PAGE_SIZE })}
+                </button>
+              )}
+              {remainingProjects > 0 && (
+                <button
+                  type="button"
+                  data-testid="projects-load-more"
+                  onClick={() =>
+                    setVisibleProjectCount((prev) =>
+                      Math.min(filteredProjects.length, prev + PAGE_STEP)
+                    )
+                  }
+                  className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  {remainingProjects <= PAGE_STEP
+                    ? t("tables.show_all", { count: filteredProjects.length })
+                    : t("tables.load_more", {
+                        step: Math.min(PAGE_STEP, remainingProjects),
+                        remaining: remainingProjects,
+                      })}
+                </button>
+              )}
+            </div>
           </div>
         )}
       </section>

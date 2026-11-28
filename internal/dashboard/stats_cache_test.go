@@ -10,6 +10,7 @@ import (
 
 	"ai-flight-dashboard/internal/dashboard"
 	"ai-flight-dashboard/internal/model"
+	"ai-flight-dashboard/internal/testutil"
 )
 
 func TestStatsCacheReusesFreshValueAndReturnsCopies(t *testing.T) {
@@ -283,3 +284,93 @@ func TestStatsCacheGetJSONCoalescesConcurrentBuilds(t *testing.T) {
 		}
 	}
 }
+
+func TestStatsCacheReusesPeriodInvariantSlicesAcrossPeriods(t *testing.T) {
+	now := time.Date(2026, 5, 10, 12, 0, 0, 0, time.UTC)
+	cache := dashboard.NewStatsCacheWithClock(30*time.Second, func() time.Time { return now })
+
+	database := testutil.NewTestDB(t)
+	defer database.Close()
+	calc := testutil.NewTestCalc(t)
+
+	ts := time.Now().UTC().Add(-2 * time.Hour)
+	if err := database.InsertUsageWithTime(
+		model.TokenUsage{Source: "Claude Code", Model: "claude-opus-4-7", InputTokens: 1000, OutputTokens: 100, UUID: "inv-1"},
+		2.00, ts, "/a.jsonl", "dev1",
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// First call warms period-invariant sub-cache (periods, 30d heatmap, 30d tool_share, devices) for ("all", "").
+	s30d, err := dashboard.BuildStatsSummaryWithCache(cache, database, calc, "all", "", "30d", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s30d.Periods) != 8 || len(s30d.Devices) != 1 || len(s30d.Charts.CalendarHeatmap) != 30 {
+		t.Fatalf("unexpected 30d summary: periods=%d devices=%d heatmap=%d", len(s30d.Periods), len(s30d.Devices), len(s30d.Charts.CalendarHeatmap))
+	}
+
+	// Mutate returned slices to ensure isolation from cached copies.
+	s30d.Periods[0].Label = "MUTATED"
+	s30d.Devices[0].DisplayName = "MUTATED"
+	s30d.Charts.CalendarHeatmap[0].Date = "MUTATED"
+
+	// Insert a new row on a new device WITHOUT clearing cache: switching period 30d -> 7d -> 24h -> ALL
+	// must reuse the cached period-invariant slices (periods/heatmap/tool_share/devices) while
+	// still building period-specific daily_costs & sources for each period.
+	if err := database.InsertUsageWithTime(
+		model.TokenUsage{Source: "Codex", Model: "gpt-5.5", InputTokens: 500, OutputTokens: 50, UUID: "inv-2"},
+		1.00, ts, "/b.jsonl", "dev2",
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, period := range []string{"7d", "24h", "ALL"} {
+		resp, err := dashboard.BuildStatsSummaryWithCache(cache, database, calc, "all", "", period, false)
+		if err != nil {
+			t.Fatalf("BuildStatsSummaryWithCache(%s): %v", period, err)
+		}
+		if resp.Periods[0].Label == "MUTATED" || resp.Devices[0].DisplayName == "MUTATED" {
+			t.Fatalf("period %s returned mutated cached slice", period)
+		}
+		// Cached period-invariant devices still has 1 device (dev1) because Clear() wasn't called yet.
+		if len(resp.Devices) != 1 || resp.Devices[0].ID != "dev1" {
+			t.Fatalf("expected period %s to reuse cached devices [dev1], got %+v", period, resp.Devices)
+		}
+		// Cached periods ALL still reflects $2.00 (not $3.00).
+		allP := resp.Periods[len(resp.Periods)-1]
+		if allP.Cost != 2.00 {
+			t.Fatalf("expected period %s to reuse cached periods (ALL=$2.00), got %+v", period, allP)
+		}
+	}
+
+	// Clear() must invalidate period-invariant sub-caches immediately so dev2 & $3.00 appear.
+	cache.Clear()
+	afterClear, err := dashboard.BuildStatsSummaryWithCache(cache, database, calc, "all", "", "24h", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterClear.Devices) != 2 {
+		t.Fatalf("expected 2 devices after Clear(), got %+v", afterClear.Devices)
+	}
+	if allP := afterClear.Periods[len(afterClear.Periods)-1]; allP.Cost != 3.00 {
+		t.Fatalf("expected ALL cost $3.00 after Clear(), got %+v", allP)
+	}
+
+	// TTL expiry must also invalidate period-invariant sub-caches.
+	if err := database.InsertUsageWithTime(
+		model.TokenUsage{Source: "Gemini CLI", Model: "gemini-2.5-pro", InputTokens: 200, OutputTokens: 20, UUID: "inv-3"},
+		0.50, ts, "/c.jsonl", "dev3",
+	); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(31 * time.Second)
+	afterTTL, err := dashboard.BuildStatsSummaryWithCache(cache, database, calc, "all", "", "7d", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterTTL.Devices) != 3 {
+		t.Fatalf("expected 3 devices after TTL expiry, got %+v", afterTTL.Devices)
+	}
+}
+

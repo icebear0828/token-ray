@@ -92,7 +92,7 @@ func (d *DB) querySyncRecordsPage(since time.Time, afterID int64, limit int, dev
 		args = append(args, limit+1)
 	}
 
-	rows, err := d.conn.Query(query, args...)
+	rows, err := d.readConn.Query(query, args...)
 	if err != nil {
 		return model.SyncPullResponse{}, err
 	}
