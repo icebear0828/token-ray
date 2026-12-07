@@ -33,15 +33,11 @@ type ConvDBUsage struct {
 }
 
 // buildTokenUsage converts a parsed ConvDBUsage into the model.TokenUsage
-// emitted to the sink.
-// Integration note: once model.TokenUsage exposes RawModel and ModelEnum
-// (added by @storage), assign u.RawModel = rec.RawModel and
-// u.ModelEnum = rec.ModelEnum here.
+// emitted to the sink, preserving raw model variant metadata.
 func buildTokenUsage(rec ConvDBUsage) model.TokenUsage {
 	u := rec.Usage
-	// TODO(merge): wire variant metadata onto model.TokenUsage once @storage merges:
-	// u.RawModel = rec.RawModel
-	// u.ModelEnum = rec.ModelEnum
+	u.RawModel = rec.RawModel
+	u.ModelEnum = rec.ModelEnum
 	return u
 }
 

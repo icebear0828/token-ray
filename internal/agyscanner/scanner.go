@@ -230,6 +230,7 @@ func (s *Scanner) scanTrajectoryWithOffset(port int, cascadeID string, lastCount
 		usages = append(usages, model.TokenUsage{
 			Source:       antigravity.Source,
 			Model:        modelName,
+			RawModel:     cm.ResponseModel,
 			Project:      project,
 			InputTokens:  totalInput,
 			CachedTokens: cached,

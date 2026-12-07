@@ -17,6 +17,7 @@ import (
 
 	"ai-flight-dashboard/internal/antigravity"
 	"ai-flight-dashboard/internal/calculator"
+	"ai-flight-dashboard/internal/dashboard"
 	"ai-flight-dashboard/internal/db"
 	"ai-flight-dashboard/internal/model"
 	"ai-flight-dashboard/internal/source"
@@ -909,5 +910,180 @@ func TestBackfillScansConvDBsDirectlyWithoutAgyBinary(t *testing.T) {
 	}
 	if n2 != 0 {
 		t.Fatalf("second Backfill want 0 new records, got %d", n2)
+	}
+}
+
+func TestConvDBVariantPipelineHotColdMigrationAndDashboardStats(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	coldTS := now.Add(-72 * time.Hour)
+	hotTS := now.Add(-2 * time.Hour)
+	cascadeID := "conv-e2e-variants"
+
+	convDir := t.TempDir()
+	createConvDBFixture(t, filepath.Join(convDir, cascadeID+".db"), []convDBFixtureRow{
+		{
+			idx: 0,
+			spec: pbGenMetaSpec{
+				stepIndices:   []int{2},
+				inputTokens:   1000,
+				cacheRead:     500,
+				outputTokens:  200,
+				d11Sec:        2,
+				responseModel: "gemini-3.8-flash-n",
+				metadataMap:   map[string]string{"model_enum": "MODEL_PLACEHOLDER_M319"},
+				displayName:   "",
+			},
+			stepTS: coldTS,
+		},
+		{
+			idx: 1,
+			spec: pbGenMetaSpec{
+				stepIndices:   []int{5},
+				inputTokens:   2000,
+				cacheRead:     300,
+				outputTokens:  400,
+				d11Sec:        3,
+				responseModel: "gemini-3.8-flash-a",
+				metadataMap:   map[string]string{"model_enum": "MODEL_PLACEHOLDER_M319"},
+				displayName:   "Gemini 3.8 Flash (High)",
+			},
+			stepTS: hotTS,
+		},
+	}, "file:///Users/c/token")
+
+	database, err := db.New(filepath.Join(t.TempDir(), "integrated.db"))
+	if err != nil {
+		t.Fatalf("db.New: %v", err)
+	}
+	defer database.Close()
+	calc := testutil.NewTestCalc(t)
+
+	// Seed pre-existing legacy local Antigravity RPC rows (including one UUID
+	// that collides with convdb step_indices[0]=2) plus a remote peer RPC row.
+	legacyRows := []struct {
+		uuid   string
+		dev    string
+		tokens int
+		cost   float64
+	}{
+		{"agy:" + cascadeID + ":0", "local-mac", 9999, 9.99},
+		{"agy:" + cascadeID + ":2", "local-mac", 8888, 8.88},
+		{"agy:" + cascadeID + ":0", "remote-peer", 700, 0.70},
+	}
+	for _, r := range legacyRows {
+		if err := database.RawExec(
+			`INSERT INTO usage_records (uuid, log_timestamp, updated_at, source, model, project, input_tokens, cached_tokens, cache_creation_tokens, output_tokens, cost_usd, file_path, device_id, superseded)
+			 VALUES (?, ?, ?, ?, 'gemini-3.8-flash', 'token', ?, 0, 0, 50, ?, ?, ?, 0)`,
+			r.uuid,
+			coldTS.Format("2006-01-02T15:04:05.000000000Z"),
+			coldTS.Format("2006-01-02T15:04:05.000000000Z"),
+			antigravity.Source,
+			r.tokens,
+			r.cost,
+			"agy://"+cascadeID,
+			r.dev,
+		); err != nil {
+			t.Fatalf("seed legacy row %s: %v", r.uuid, err)
+		}
+	}
+
+	sink := source.NewDBSink(database, calc, "local-mac", nil)
+	s := &Scanner{
+		sink:             sink,
+		ConversationsDir: convDir,
+	}
+
+	n, err := s.Scan()
+	if err != nil {
+		t.Fatalf("Scanner.Scan: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("Scanner.Scan want 2 records, got %d", n)
+	}
+
+	// Belt-and-suspenders post-backfill legacy RPC supersede must be an idempotent
+	// no-op for rows already superseded by sink.Supersede, and must never touch
+	// new agy-db:// rows or remote peers.
+	extraSuperseded, err := database.SupersedeLegacyAntigravityRPCByOffsetPrefix("local-mac", convDBOffsetPrefix)
+	if err != nil {
+		t.Fatalf("SupersedeLegacyAntigravityRPCByOffsetPrefix: %v", err)
+	}
+	if extraSuperseded != 0 {
+		t.Fatalf("expected 0 extra superseded rows after sink.Supersede, got %d", extraSuperseded)
+	}
+
+	// Fold >48h rows into cold rollups + usage_model_variants and VACUUM.
+	res, ran, err := database.RunHotColdMigrationIfNeeded(now.Add(-db.DefaultHotRetention))
+	if err != nil {
+		t.Fatalf("RunHotColdMigrationIfNeeded: %v", err)
+	}
+	if !ran {
+		t.Fatal("expected hot-cold migration to run")
+	}
+	// Archived: cold local agy-db row + cold remote agy:// row = 2 active rows.
+	if res.ArchivedRows != 2 {
+		t.Fatalf("expected 2 archived rows (1 local convdb + 1 remote), got %+v", res)
+	}
+	if res.VariantBuckets != 1 {
+		t.Fatalf("expected 1 archived variant bucket for cold gemini-3.8-flash-n, got %+v", res)
+	}
+
+	// Full-history BuildStats must merge cold usage_model_variants + hot usage_records
+	// under base model gemini-3.8-flash with zero legacy double-counting.
+	allStats, err := dashboard.BuildStats(database, calc, "local-mac", "", "ALL", false)
+	if err != nil {
+		t.Fatalf("BuildStats(ALL): %v", err)
+	}
+	var agyAll *model.SourceStats
+	for i := range allStats.Sources {
+		if allStats.Sources[i].Name == antigravity.Source {
+			agyAll = &allStats.Sources[i]
+			break
+		}
+	}
+	if agyAll == nil {
+		t.Fatalf("Antigravity source missing from BuildStats(ALL): %+v", allStats.Sources)
+	}
+	if agyAll.TotalEvents != 2 || agyAll.TotalInput != 3800 || agyAll.TotalCached != 800 || agyAll.TotalOutput != 600 {
+		t.Fatalf("unexpected ALL Antigravity totals (legacy RPC double-count?): %+v", agyAll)
+	}
+	if len(agyAll.Models) != 1 || agyAll.Models[0].Model != "gemini-3.8-flash" {
+		t.Fatalf("expected single base model gemini-3.8-flash, got %+v", agyAll.Models)
+	}
+	gotVariants := make(map[string]model.ModelVariant)
+	for _, v := range agyAll.Models[0].Variants {
+		gotVariants[v.RawModel] = v
+	}
+	if len(gotVariants) != 2 {
+		t.Fatalf("expected 2 merged hot+cold variants, got %+v", agyAll.Models[0].Variants)
+	}
+	coldVar, ok := gotVariants["gemini-3.8-flash-n"]
+	if !ok || coldVar.ModelEnum != "MODEL_PLACEHOLDER_M319" || coldVar.Events != 1 || coldVar.InputTokens != 1500 || coldVar.CachedTokens != 500 || coldVar.OutputTokens != 200 {
+		t.Errorf("cold variant mismatch: %+v", coldVar)
+	}
+	hotVar, ok := gotVariants["gemini-3.8-flash-a"]
+	if !ok || hotVar.ModelEnum != "MODEL_PLACEHOLDER_M319" || hotVar.Events != 1 || hotVar.InputTokens != 2300 || hotVar.CachedTokens != 300 || hotVar.OutputTokens != 400 {
+		t.Errorf("hot variant mismatch: %+v", hotVar)
+	}
+
+	// 24h BuildStats must return ONLY the hot variant.
+	dayStats, err := dashboard.BuildStats(database, calc, "local-mac", "", "24h", false)
+	if err != nil {
+		t.Fatalf("BuildStats(24h): %v", err)
+	}
+	if len(dayStats.Sources) != 1 || len(dayStats.Sources[0].Models) != 1 || len(dayStats.Sources[0].Models[0].Variants) != 1 {
+		t.Fatalf("expected 1 hot variant in 24h window, got %+v", dayStats.Sources)
+	}
+	if v := dayStats.Sources[0].Models[0].Variants[0]; v.RawModel != "gemini-3.8-flash-a" || v.ModelEnum != "MODEL_PLACEHOLDER_M319" {
+		t.Errorf("24h variant mismatch: %+v", v)
+	}
+
+	// Remote peer's legacy RPC row must remain untouched and archived intact.
+	remoteStats, err := dashboard.BuildStats(database, calc, "remote-peer", "", "ALL", false)
+	if err != nil {
+		t.Fatalf("BuildStats(remote-peer): %v", err)
+	}
+	if len(remoteStats.Sources) != 1 || remoteStats.Sources[0].TotalInput != 700 || remoteStats.Sources[0].TotalEvents != 1 {
+		t.Fatalf("remote peer must stay untouched (700 in, 1 event), got %+v", remoteStats.Sources)
 	}
 }
