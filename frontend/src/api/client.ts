@@ -9,6 +9,7 @@ import {
   LANSelfResponse,
   LanPeer,
   ModelStats,
+  ModelVariant,
   PeriodStats,
   PluginIndexEntry,
   PluginManifest,
@@ -130,8 +131,31 @@ const normalizePeriod = (raw: unknown): PeriodStats => {
   };
 };
 
+const normalizeVariant = (raw: unknown): ModelVariant => {
+  const v = record(raw);
+  const rawModel = typeof v.raw_model === "string" ? v.raw_model.trim() : "";
+  const modelEnum =
+    typeof v.model_enum === "string" && v.model_enum.trim() !== ""
+      ? v.model_enum.trim()
+      : undefined;
+  const lastSeen = typeof v.last_seen === "string" ? v.last_seen.trim() : "";
+  return {
+    raw_model: rawModel,
+    ...(modelEnum ? { model_enum: modelEnum } : {}),
+    events: num(v.events),
+    input_tokens: num(v.input_tokens),
+    cached_tokens: num(v.cached_tokens),
+    cache_creation_tokens: num(v.cache_creation_tokens),
+    output_tokens: num(v.output_tokens),
+    cost_usd: num(v.cost_usd),
+    last_seen: lastSeen,
+  };
+};
+
 const normalizeModel = (raw: unknown): ModelStats => {
   const m = record(raw);
+  const rawVariants = Array.isArray(m.variants) ? m.variants : [];
+  const variants = rawVariants.length > 0 ? rawVariants.map(normalizeVariant) : undefined;
   return {
     model: str(m.model, "unknown"),
     events: num(m.events),
@@ -148,6 +172,7 @@ const normalizeModel = (raw: unknown): ModelStats => {
     cached_price_per_m: num(m.cached_price_per_m),
     cache_creation_price_per_m: num(m.cache_creation_price_per_m),
     output_price_per_m: num(m.output_price_per_m),
+    ...(variants ? { variants } : {}),
   };
 };
 

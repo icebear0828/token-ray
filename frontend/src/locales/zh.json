@@ -134,7 +134,15 @@
     "load_more": "加载更多 +{{step}} (剩余 {{remaining}})",
     "show_all": "展开全部 ({{count}})",
     "show_less": "收起至前 {{count}} 项",
-    "showing_cap": "已显示前 {{shown}} / 共 {{total}} 项"
+    "showing_cap": "已显示前 {{shown}} / 共 {{total}} 项",
+    "variant_count_one": "1 变体",
+    "variant_count": "{{count}} 变体",
+    "variant_raw_model": "原始模型",
+    "variant_raw_empty": "(空)",
+    "variant_model_enum": "占位枚举",
+    "variant_last_seen": "最近活跃",
+    "expand_variants": "展开 {{model}} 的 {{count}} 个变体",
+    "collapse_variants": "收起 {{model}} 的 {{count}} 个变体"
   },
   "drawers": {
     "lan_btn": "LAN 雷达",
