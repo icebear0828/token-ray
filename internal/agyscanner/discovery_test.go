@@ -24,6 +24,9 @@ func TestPortDiscoveryCachesUnchangedLogFiles(t *testing.T) {
 	if err := os.WriteFile(log2, []byte(logPortLine(1002, 41002)), 0644); err != nil {
 		t.Fatal(err)
 	}
+	fixed := time.Date(2026, 11, 28, 2, 0, 0, 0, time.UTC)
+	_ = os.Chtimes(log1, fixed, fixed)
+	_ = os.Chtimes(log2, fixed, fixed)
 
 	parseCalls := make(map[string]int)
 	var lastFromOffset int64
@@ -83,6 +86,8 @@ func TestPortDiscoverySkipsDeadPIDWithoutDialing(t *testing.T) {
 	if err := os.WriteFile(logPath, []byte(logPortLine(999999, 42001)), 0644); err != nil {
 		t.Fatal(err)
 	}
+	fixed := time.Date(2026, 11, 28, 3, 0, 0, 0, time.UTC)
+	_ = os.Chtimes(logPath, fixed, fixed)
 
 	parseCalls := 0
 	pidChecks := 0
@@ -126,6 +131,8 @@ func TestPortDiscoveryCachesDeadPortAfterFailedDial(t *testing.T) {
 	if err := os.WriteFile(logPath, []byte(logPortLine(2001, 43001)), 0644); err != nil {
 		t.Fatal(err)
 	}
+	fixed := time.Date(2026, 11, 28, 4, 0, 0, 0, time.UTC)
+	_ = os.Chtimes(logPath, fixed, fixed)
 
 	parseCalls := 0
 	dialCalls := 0

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"ai-flight-dashboard/internal/antigravity"
+	"ai-flight-dashboard/internal/calculator"
 	"ai-flight-dashboard/internal/model"
 	"ai-flight-dashboard/internal/source"
 	"ai-flight-dashboard/internal/watcher"
@@ -36,17 +37,19 @@ type trajectoryCacheEntry struct {
 }
 
 type Scanner struct {
-	sink         source.Sink
-	LogDir       string
-	HistPath     string
-	BrainDir     string
-	SettingsPath string
+	sink             source.Sink
+	ConversationsDir string
+	LogDir           string
+	HistPath         string
+	BrainDir         string
+	SettingsPath     string
 
-	mu           sync.Mutex
-	lastFull     time.Time
-	fullInterval time.Duration
-	discovery    portDiscovery
-	trajectories map[trajectoryCacheKey]trajectoryCacheEntry
+	mu             sync.Mutex
+	lastFull       time.Time
+	fullInterval   time.Duration
+	convDBCache    map[string]convDBCacheEntry
+	convDBOpenHook func(path string) // optional hook for tests
+	trajectories   map[trajectoryCacheKey]trajectoryCacheEntry
 
 	metaMu        sync.Mutex
 	workspaces    map[string]string
@@ -68,12 +71,13 @@ func New(sink source.Sink) *Scanner {
 	home, _ := os.UserHomeDir()
 	base := filepath.Join(home, ".gemini", "antigravity-cli")
 	return &Scanner{
-		sink:         sink,
-		LogDir:       filepath.Join(base, "log"),
-		HistPath:     filepath.Join(base, "history.jsonl"),
-		BrainDir:     filepath.Join(base, "brain"),
-		SettingsPath: filepath.Join(base, "settings.json"),
-		fullInterval: time.Minute,
+		sink:             sink,
+		ConversationsDir: filepath.Join(base, "conversations"),
+		LogDir:           filepath.Join(base, "log"),
+		HistPath:         filepath.Join(base, "history.jsonl"),
+		BrainDir:         filepath.Join(base, "brain"),
+		SettingsPath:     filepath.Join(base, "settings.json"),
+		fullInterval:     time.Minute,
 	}
 }
 
@@ -92,40 +96,16 @@ func (s *Scanner) Scan() (int, error) {
 	offsets, hasOffsets := s.allOffsets()
 
 	total := 0
-	if n, err := s.scanTranscriptsWithOffsets(offsets, hasOffsets); err == nil {
+	convDBIDs, n, err := s.scanConvDBsWithOffsets(offsets, hasOffsets)
+	if err == nil {
 		total += n
 	}
 
-	ports := s.discovery.discover(s.LogDir)
-	s.pruneInactivePorts(ports)
-	if len(ports) == 0 {
-		return total, nil
-	}
-
-	workspaces := s.loadWorkspaces()
-	for _, ap := range ports {
-		n, err := s.scanPortTrajectories(ap.Port, workspaces, offsets)
-		if err != nil {
-			continue
-		}
+	if n, err := s.scanTranscriptsWithOffsets(offsets, hasOffsets, convDBIDs, false); err == nil {
 		total += n
 	}
+
 	return total, nil
-}
-
-func (s *Scanner) pruneInactivePorts(ports []ActivePort) {
-	if len(s.trajectories) == 0 {
-		return
-	}
-	active := make(map[int]struct{}, len(ports))
-	for _, ap := range ports {
-		active[ap.Port] = struct{}{}
-	}
-	for k := range s.trajectories {
-		if _, ok := active[k.port]; !ok {
-			delete(s.trajectories, k)
-		}
-	}
 }
 
 func (s *Scanner) scanPortTrajectories(port int, workspaces map[string]string, offsets map[string]int64) (int, error) {
@@ -341,8 +321,9 @@ func readWorkspaces(path string) map[string]string {
 }
 
 // normalizeDisplayName converts display names to pricing table keys:
-//   "Gemini 3.5 Flash (Low)" → "gemini-3.5-flash"
-//   "Claude Sonnet 4.6 (Thinking)" → "claude-sonnet-4-6"
+//
+//	"Gemini 3.5 Flash (Low)" → "gemini-3.5-flash"
+//	"Claude Sonnet 4.6 (Thinking)" → "claude-sonnet-4-6"
 func normalizeDisplayName(name string) string {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -368,17 +349,14 @@ func normalizeDisplayName(name string) string {
 	return strings.Trim(b.String(), "-")
 }
 
-// normalizeResponseModel strips internal suffixes (e.g. "-a", "-b") from
-// Google's internal model IDs so they match the pricing table entries.
+// normalizeResponseModel strips internal suffixes (e.g. "-n", "-a", "-high")
+// from Google's internal model IDs so they match the pricing table entries.
 func normalizeResponseModel(name string) string {
+	name = strings.TrimSpace(name)
 	if name == "" {
 		return ""
 	}
-	for _, suffix := range []string{"-thinking", "-extra-low", "-high", "-medium", "-low", "-a", "-b", "-c", "-d"} {
-		if strings.HasSuffix(name, suffix) {
-			name = name[:len(name)-len(suffix)]
-		}
-	}
+	name = calculator.NormalizeModelName(name)
 	if name == "gemini-default" {
 		return ""
 	}
@@ -469,15 +447,16 @@ func readSignature(path string) (fileSignature, bool) {
 
 // ScanTranscripts scans the brain directory. It walks the directory at most
 // once per fullInterval and otherwise revisits only the transcripts already
-// recorded in scan_offsets.
+// recorded in scan_offsets. Conversations that have a corresponding .db file
+// in ConversationsDir are skipped.
 func (s *Scanner) ScanTranscripts() (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	offsets, hasOffsets := s.allOffsets()
-	return s.scanTranscriptsWithOffsets(offsets, hasOffsets)
+	return s.scanTranscriptsWithOffsets(offsets, hasOffsets, s.listConvDBIDs(), false)
 }
 
-func (s *Scanner) scanTranscriptsWithOffsets(offsets map[string]int64, hasOffsets bool) (int, error) {
+func (s *Scanner) scanTranscriptsWithOffsets(offsets map[string]int64, hasOffsets bool, skipCascadeIDs map[string]struct{}, forceFull bool) (int, error) {
 	if s.BrainDir == "" {
 		return 0, nil
 	}
@@ -488,17 +467,17 @@ func (s *Scanner) scanTranscriptsWithOffsets(offsets map[string]int64, hasOffset
 	workspaces := s.loadWorkspaces()
 	defaultModel := s.loadDefaultModel()
 
-	full := s.shouldFullScan()
+	full := forceFull || s.shouldFullScan()
 	if !hasOffsets {
 		full = true
 	}
 	if full {
-		return s.walkTranscripts(workspaces, defaultModel, offsets)
+		return s.walkTranscripts(workspaces, defaultModel, offsets, skipCascadeIDs)
 	}
-	return s.scanKnownTranscripts(workspaces, defaultModel, offsets)
+	return s.scanKnownTranscripts(workspaces, defaultModel, offsets, skipCascadeIDs)
 }
 
-func (s *Scanner) walkTranscripts(workspaces map[string]string, defaultModel string, offsets map[string]int64) (int, error) {
+func (s *Scanner) walkTranscripts(workspaces map[string]string, defaultModel string, offsets map[string]int64, skipCascadeIDs map[string]struct{}) (int, error) {
 	entries, err := os.ReadDir(s.BrainDir)
 	if err != nil {
 		return 0, err
@@ -510,6 +489,9 @@ func (s *Scanner) walkTranscripts(workspaces map[string]string, defaultModel str
 			continue
 		}
 		cascadeID := e.Name()
+		if _, skip := skipCascadeIDs[cascadeID]; skip {
+			continue
+		}
 		path := transcriptPath(s.BrainDir, cascadeID)
 		info, err := os.Stat(path)
 		if err != nil || info.Size() == 0 {
@@ -524,13 +506,16 @@ func (s *Scanner) walkTranscripts(workspaces map[string]string, defaultModel str
 	return total, nil
 }
 
-func (s *Scanner) scanKnownTranscripts(workspaces map[string]string, defaultModel string, offsets map[string]int64) (int, error) {
+func (s *Scanner) scanKnownTranscripts(workspaces map[string]string, defaultModel string, offsets map[string]int64, skipCascadeIDs map[string]struct{}) (int, error) {
 	total := 0
 	for key := range offsets {
 		if !strings.HasPrefix(key, transcriptOffsetPrefix) {
 			continue
 		}
 		cascadeID := strings.TrimPrefix(key, transcriptOffsetPrefix)
+		if _, skip := skipCascadeIDs[cascadeID]; skip {
+			continue
+		}
 		path := transcriptPath(s.BrainDir, cascadeID)
 		info, err := os.Stat(path)
 		if err != nil || info.Size() == 0 {
