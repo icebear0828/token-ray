@@ -26,26 +26,49 @@ import { SourceBadge } from "./SourceBadge";
 const PAGE_SIZE = 25;
 const PAGE_STEP = 50;
 const MAX_VARIANT_PREVIEW_PILLS = 2;
+const EFFORT_OR_THINKING_SUFFIX_RE = /(?:-(?:extra-low|xhigh|high|medium|low|thinking))+$/i;
 
 interface VariantSummaryPreview {
   pills: string[];
   overflowCount: number;
 }
 
+function stripEffortOrThinkingSuffix(raw: string): string {
+  return raw.trim().replace(EFFORT_OR_THINKING_SUFFIX_RE, "");
+}
+
 function formatCompactModelEnum(modelEnum: string | undefined): string {
-  if (!modelEnum) return "";
-  return modelEnum.replace(/^MODEL_PLACEHOLDER_/i, "");
+  const trimmed = modelEnum?.trim();
+  if (!trimmed) return "";
+  return trimmed.replace(/^MODEL_PLACEHOLDER_/i, "");
+}
+
+function getValidVariants(
+  baseModel: string,
+  variants: ModelVariant[] | undefined
+): ModelVariant[] {
+  if (!variants || variants.length === 0) return [];
+  const nonEmpty = variants.filter(
+    (variant) => typeof variant.raw_model === "string" && variant.raw_model.trim().length > 0
+  );
+  if (nonEmpty.length === 0) return [];
+  const baseLower = baseModel.trim().toLowerCase();
+  const hasGenuineVariant = nonEmpty.some(
+    (variant) => stripEffortOrThinkingSuffix(variant.raw_model).toLowerCase() !== baseLower
+  );
+  return hasGenuineVariant ? nonEmpty : [];
 }
 
 function extractVariantSuffixOrAlias(baseModel: string, rawModel: string): string | null {
   const raw = rawModel.trim();
   const base = baseModel.trim();
   if (!raw) return null;
-  const rawLower = raw.toLowerCase();
+  const stripped = stripEffortOrThinkingSuffix(raw);
+  const strippedLower = stripped.toLowerCase();
   const baseLower = base.toLowerCase();
-  if (rawLower === baseLower) return null;
-  if (base && rawLower.startsWith(baseLower)) {
-    const suffix = raw.slice(base.length);
+  if (!stripped || strippedLower === baseLower) return null;
+  if (base && strippedLower.startsWith(baseLower)) {
+    const suffix = stripped.slice(base.length);
     if (/^[-_./:]/.test(suffix)) {
       return suffix;
     }
@@ -56,8 +79,6 @@ function extractVariantSuffixOrAlias(baseModel: string, rawModel: string): strin
 function buildVariantPreview(baseModel: string, variants: ModelVariant[]): VariantSummaryPreview {
   const rawLabels: string[] = [];
   const seenRaw = new Set<string>();
-  const enumLabels: string[] = [];
-  const seenEnum = new Set<string>();
 
   for (const variant of variants) {
     const rawLabel = extractVariantSuffixOrAlias(baseModel, variant.raw_model);
@@ -68,20 +89,11 @@ function buildVariantPreview(baseModel: string, variants: ModelVariant[]): Varia
         rawLabels.push(rawLabel);
       }
     }
-    const compactEnum = formatCompactModelEnum(variant.model_enum);
-    if (compactEnum) {
-      const key = compactEnum.toLowerCase();
-      if (!seenEnum.has(key)) {
-        seenEnum.add(key);
-        enumLabels.push(compactEnum);
-      }
-    }
   }
 
-  const chosen = rawLabels.length > 0 ? rawLabels : enumLabels;
   return {
-    pills: chosen.slice(0, MAX_VARIANT_PREVIEW_PILLS),
-    overflowCount: Math.max(0, chosen.length - MAX_VARIANT_PREVIEW_PILLS),
+    pills: rawLabels.slice(0, MAX_VARIANT_PREVIEW_PILLS),
+    overflowCount: Math.max(0, rawLabels.length - MAX_VARIANT_PREVIEW_PILLS),
   };
 }
 
@@ -266,7 +278,7 @@ export const AttributionTables = React.memo(function AttributionTables({
           (r) =>
             r.model.toLowerCase().includes(q) ||
             r.sourceName.toLowerCase().includes(q) ||
-            (r.variants ?? []).some(
+            getValidVariants(r.model, r.variants).some(
               (v) =>
                 v.raw_model.toLowerCase().includes(q) ||
                 (v.model_enum ?? "").toLowerCase().includes(q)
@@ -695,7 +707,7 @@ export const AttributionTables = React.memo(function AttributionTables({
                   const costSharePct =
                     totalModelCost > 0 ? (row.total_cost / totalModelCost) * 100 : 0;
                   const rowKey = variantRowKey(row.sourceName, row.model);
-                  const variants = row.variants ?? [];
+                  const variants = getValidVariants(row.model, row.variants);
                   const hasVariants = variants.length > 0;
                   const isExpanded = hasVariants && expandedVariantRows.has(rowKey);
                   const preview = hasVariants ? buildVariantPreview(row.model, variants) : null;
@@ -753,7 +765,7 @@ export const AttributionTables = React.memo(function AttributionTables({
                                   <span
                                     key={pill}
                                     title={pill}
-                                    className="font-mono-num max-w-[140px] truncate rounded bg-white/90 px-1 py-px text-[10px] font-semibold text-violet-800 shadow-[inset_0_0_0_1px_rgba(124,58,237,0.12)] dark:bg-violet-950/90 dark:text-violet-200 dark:shadow-[inset_0_0_0_1px_rgba(167,139,250,0.2)]"
+                                    className="font-mono-num max-w-[180px] truncate rounded bg-white/90 px-1 py-px text-[10px] font-semibold text-violet-800 shadow-[inset_0_0_0_1px_rgba(124,58,237,0.12)] dark:bg-violet-950/90 dark:text-violet-200 dark:shadow-[inset_0_0_0_1px_rgba(167,139,250,0.2)]"
                                   >
                                     {pill}
                                   </span>
@@ -904,7 +916,7 @@ export const AttributionTables = React.memo(function AttributionTables({
                                       data-testid="model-variant-enum"
                                       title={variant.model_enum}
                                       aria-label={`${t("tables.variant_model_enum")}: ${variant.model_enum}`}
-                                      className="font-mono-num inline-flex items-center rounded border border-violet-200/90 bg-violet-50 px-1.5 py-px text-[10px] font-semibold text-violet-700 dark:border-violet-800/80 dark:bg-violet-950/70 dark:text-violet-300"
+                                      className="font-mono-num inline-flex items-center rounded border border-slate-200/90 bg-slate-100/80 px-1.5 py-px text-[10px] font-medium text-slate-500 dark:border-slate-700/80 dark:bg-slate-800/70 dark:text-slate-400"
                                     >
                                       {compactEnum}
                                     </span>

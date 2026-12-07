@@ -1144,7 +1144,9 @@ export function App() {
         <ErrorBoundary fallback={renderSectionError}>
           <ActivityHeatmap
             data={data?.charts?.calendar_heatmap ?? []}
+            windowLabel={selectedWindow}
             currency={currency}
+            refreshing={isChartRefreshing}
           />
         </ErrorBoundary>
 
