@@ -32,6 +32,11 @@ func TestStatsCacheReusesFreshValueAndReturnsCopies(t *testing.T) {
 				Name: "Codex",
 				Models: []model.ModelStats{{
 					Model: "gpt-5.5",
+					Variants: []model.ModelVariant{{
+						RawModel:  "gpt-5.5-raw",
+						ModelEnum: "MODEL_PLACEHOLDER_M1",
+						Events:    1,
+					}},
 				}},
 			}},
 			Devices:  []model.DeviceInfo{{ID: "local", DisplayName: "local"}},
@@ -49,6 +54,7 @@ func TestStatsCacheReusesFreshValueAndReturnsCopies(t *testing.T) {
 	first.Charts.CalendarHeatmap[0].Date = "mutated"
 	first.Charts.ToolShare[0].Source = "mutated"
 	first.Sources[0].Models[0].Model = "mutated"
+	first.Sources[0].Models[0].Variants[0].RawModel = "mutated"
 
 	second, err := cache.Get(key, build)
 	if err != nil {
@@ -58,7 +64,7 @@ func TestStatsCacheReusesFreshValueAndReturnsCopies(t *testing.T) {
 	if builds != 1 {
 		t.Fatalf("expected one build within TTL, got %d", builds)
 	}
-	if second.Periods[0].Label != "ALL" || second.Sources[0].Models[0].Model != "gpt-5.5" || second.Charts.DailyCosts[0].Date != "2026-06-08" || second.Charts.CalendarHeatmap[0].Date != "2026-06-08" || second.Charts.ToolShare[0].Source != "Codex" {
+	if second.Periods[0].Label != "ALL" || second.Sources[0].Models[0].Model != "gpt-5.5" || second.Sources[0].Models[0].Variants[0].RawModel != "gpt-5.5-raw" || second.Charts.DailyCosts[0].Date != "2026-06-08" || second.Charts.CalendarHeatmap[0].Date != "2026-06-08" || second.Charts.ToolShare[0].Source != "Codex" {
 		t.Fatalf("expected cached copies to be isolated from caller mutation, got %+v", second)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"ai-flight-dashboard/internal/model"
 	"database/sql"
 	"errors"
+	"fmt"
 	"math"
 	"time"
 )
@@ -29,9 +30,6 @@ func (d *DB) InsertUsage(u model.TokenUsage, cost float64, deviceID string) erro
 // InsertUsageWithTime inserts a usage record with an explicit log timestamp.
 // If UUID is present, it will UPSERT (overwrite older states of the same generation).
 // If UUID is empty, duplicate records are silently ignored.
-// InsertUsageWithTime inserts a usage record with an explicit log timestamp.
-// If UUID is present, it will UPSERT (overwrite older states of the same generation).
-// If UUID is empty, duplicate records are silently ignored.
 func (d *DB) InsertUsageWithTime(u model.TokenUsage, cost float64, logTS time.Time, filePath string, deviceID string) error {
 	return d.insertUsageWithTime(u, cost, logTS, filePath, deviceID, false)
 }
@@ -43,64 +41,258 @@ func (d *DB) RecalculateUsageCosts(calculate UsageCostCalculator) (int64, error)
 	}
 	defer tx.Rollback()
 
-	rows, err := tx.Query(`
-		SELECT id, model, input_tokens, cached_tokens, cache_creation_tokens, output_tokens, cost_usd
-		FROM usage_records
-	`)
-	if err != nil {
-		return 0, err
-	}
-
-	type costUpdate struct {
-		id   int64
-		cost float64
-	}
-	var updates []costUpdate
-	for rows.Next() {
-		var id int64
-		var modelName string
-		var inputTokens, cachedTokens, cacheCreationTokens, outputTokens int
-		var existingCost float64
-		if err := rows.Scan(&id, &modelName, &inputTokens, &cachedTokens, &cacheCreationTokens, &outputTokens, &existingCost); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		cost, err := calculate(modelName, inputTokens, cachedTokens, cacheCreationTokens, outputTokens)
-		if err != nil {
-			rows.Close()
-			return 0, err
-		}
-		if math.Abs(existingCost-cost) <= 0.000000001 {
-			continue
-		}
-		updates = append(updates, costUpdate{id: id, cost: cost})
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return 0, err
-	}
-	if err := rows.Close(); err != nil {
-		return 0, err
-	}
-
-	stmt, err := tx.Prepare("UPDATE usage_records SET cost_usd = ?, updated_at = ? WHERE id = ?")
-	if err != nil {
-		return 0, err
-	}
-	defer stmt.Close()
-
 	updatedAt := formatLogTimestamp(time.Now().UTC())
 	var changed int64
-	for _, update := range updates {
-		result, err := stmt.Exec(update.cost, updatedAt, update.id)
+
+	// 1. Recalculate hot usage_records.
+	{
+		rows, err := tx.Query(`
+			SELECT id, model, input_tokens, cached_tokens, cache_creation_tokens, output_tokens, cost_usd
+			FROM usage_records
+		`)
+		if err != nil {
+			return 0, err
+		}
+
+		type costUpdate struct {
+			id   int64
+			cost float64
+		}
+		var updates []costUpdate
+		for rows.Next() {
+			var id int64
+			var modelName string
+			var inputTokens, cachedTokens, cacheCreationTokens, outputTokens int
+			var existingCost float64
+			if err := rows.Scan(&id, &modelName, &inputTokens, &cachedTokens, &cacheCreationTokens, &outputTokens, &existingCost); err != nil {
+				rows.Close()
+				return 0, err
+			}
+			cost, err := calculate(modelName, inputTokens, cachedTokens, cacheCreationTokens, outputTokens)
+			if err != nil {
+				rows.Close()
+				return 0, err
+			}
+			if math.Abs(existingCost-cost) <= 0.000000001 {
+				continue
+			}
+			updates = append(updates, costUpdate{id: id, cost: cost})
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if err := rows.Close(); err != nil {
+			return 0, err
+		}
+
+		if len(updates) > 0 {
+			stmt, err := tx.Prepare("UPDATE usage_records SET cost_usd = ?, updated_at = ? WHERE id = ?")
+			if err != nil {
+				return 0, err
+			}
+			for _, update := range updates {
+				result, err := stmt.Exec(update.cost, updatedAt, update.id)
+				if err != nil {
+					stmt.Close()
+					return changed, err
+				}
+				n, err := result.RowsAffected()
+				if err != nil {
+					stmt.Close()
+					return changed, err
+				}
+				changed += n
+			}
+			stmt.Close()
+		}
+	}
+
+	// 2. Recalculate cold usage_hourly_rollups.
+	var rollupsChanged int64
+	{
+		rows, err := tx.Query(`
+			SELECT rowid, model, input_tokens, cached_tokens, cache_creation_tokens, output_tokens, cost_usd
+			FROM usage_hourly_rollups
+		`)
 		if err != nil {
 			return changed, err
 		}
-		n, err := result.RowsAffected()
+		type rollupCostUpdate struct {
+			rowID int64
+			cost  float64
+		}
+		var updates []rollupCostUpdate
+		for rows.Next() {
+			var rowID int64
+			var modelName string
+			var inputTokens, cachedTokens, cacheCreationTokens, outputTokens int
+			var existingCost float64
+			if err := rows.Scan(&rowID, &modelName, &inputTokens, &cachedTokens, &cacheCreationTokens, &outputTokens, &existingCost); err != nil {
+				rows.Close()
+				return changed, err
+			}
+			cost, err := calculate(modelName, inputTokens, cachedTokens, cacheCreationTokens, outputTokens)
+			if err != nil {
+				rows.Close()
+				return changed, err
+			}
+			if math.Abs(existingCost-cost) <= 0.000000001 {
+				continue
+			}
+			updates = append(updates, rollupCostUpdate{rowID: rowID, cost: cost})
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return changed, err
+		}
+		if err := rows.Close(); err != nil {
+			return changed, err
+		}
+
+		if len(updates) > 0 {
+			stmt, err := tx.Prepare("UPDATE usage_hourly_rollups SET cost_usd = ?, updated_at = ? WHERE rowid = ?")
+			if err != nil {
+				return changed, err
+			}
+			for _, u := range updates {
+				result, err := stmt.Exec(u.cost, updatedAt, u.rowID)
+				if err != nil {
+					stmt.Close()
+					return changed, err
+				}
+				n, err := result.RowsAffected()
+				if err != nil {
+					stmt.Close()
+					return changed, err
+				}
+				rollupsChanged += n
+				changed += n
+			}
+			stmt.Close()
+		}
+	}
+
+	// 3. Recalculate cold usage_model_variants (priced by canonical model).
+	{
+		rows, err := tx.Query(`
+			SELECT rowid, model, input_tokens, cached_tokens, cache_creation_tokens, output_tokens, cost_usd
+			FROM usage_model_variants
+		`)
 		if err != nil {
 			return changed, err
 		}
-		changed += n
+		type variantCostUpdate struct {
+			rowID int64
+			cost  float64
+		}
+		var updates []variantCostUpdate
+		for rows.Next() {
+			var rowID int64
+			var modelName string
+			var inputTokens, cachedTokens, cacheCreationTokens, outputTokens int
+			var existingCost float64
+			if err := rows.Scan(&rowID, &modelName, &inputTokens, &cachedTokens, &cacheCreationTokens, &outputTokens, &existingCost); err != nil {
+				rows.Close()
+				return changed, err
+			}
+			cost, err := calculate(modelName, inputTokens, cachedTokens, cacheCreationTokens, outputTokens)
+			if err != nil {
+				rows.Close()
+				return changed, err
+			}
+			if math.Abs(existingCost-cost) <= 0.000000001 {
+				continue
+			}
+			updates = append(updates, variantCostUpdate{rowID: rowID, cost: cost})
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return changed, err
+		}
+		if err := rows.Close(); err != nil {
+			return changed, err
+		}
+
+		if len(updates) > 0 {
+			stmt, err := tx.Prepare("UPDATE usage_model_variants SET cost_usd = ?, updated_at = ? WHERE rowid = ?")
+			if err != nil {
+				return changed, err
+			}
+			for _, u := range updates {
+				if _, err := stmt.Exec(u.cost, updatedAt, u.rowID); err != nil {
+					stmt.Close()
+					return changed, err
+				}
+			}
+			stmt.Close()
+		}
+	}
+
+	// 4. Recalculate session_watermarks so future resumed sessions compute delta cost at updated prices.
+	{
+		rows, err := tx.Query(`
+			SELECT rowid, model, input_tokens, cached_tokens, cache_creation_tokens, output_tokens, cost_usd
+			FROM session_watermarks
+		`)
+		if err != nil {
+			return changed, err
+		}
+		type wmCostUpdate struct {
+			rowID int64
+			cost  float64
+		}
+		var updates []wmCostUpdate
+		for rows.Next() {
+			var rowID int64
+			var modelName string
+			var inputTokens, cachedTokens, cacheCreationTokens, outputTokens int
+			var existingCost float64
+			if err := rows.Scan(&rowID, &modelName, &inputTokens, &cachedTokens, &cacheCreationTokens, &outputTokens, &existingCost); err != nil {
+				rows.Close()
+				return changed, err
+			}
+			cost, err := calculate(modelName, inputTokens, cachedTokens, cacheCreationTokens, outputTokens)
+			if err != nil {
+				rows.Close()
+				return changed, err
+			}
+			if math.Abs(existingCost-cost) <= 0.000000001 {
+				continue
+			}
+			updates = append(updates, wmCostUpdate{rowID: rowID, cost: cost})
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return changed, err
+		}
+		if err := rows.Close(); err != nil {
+			return changed, err
+		}
+
+		if len(updates) > 0 {
+			stmt, err := tx.Prepare("UPDATE session_watermarks SET cost_usd = ? WHERE rowid = ?")
+			if err != nil {
+				return changed, err
+			}
+			for _, u := range updates {
+				if _, err := stmt.Exec(u.cost, u.rowID); err != nil {
+					stmt.Close()
+					return changed, err
+				}
+			}
+			stmt.Close()
+		}
+	}
+
+	// Eliminate any trigger float drift when bulk cold rollups were recalculated.
+	if rollupsChanged > 0 {
+		if err := rebuildSourceTotalsSummaryExec(tx); err != nil {
+			return changed, err
+		}
+		if err := rebuildHourlyTotalsSummaryExec(tx); err != nil {
+			return changed, err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -108,19 +300,94 @@ func (d *DB) RecalculateUsageCosts(calculate UsageCostCalculator) (int64, error)
 	}
 	return changed, nil
 }
+
 func (d *DB) insertUsageWithTime(u model.TokenUsage, cost float64, logTS time.Time, filePath string, deviceID string, superseded bool) error {
 	return insertUsageWithTimeExec(d.conn, u, cost, logTS, filePath, deviceID, superseded)
 }
+
 func (d *DB) insertUsageWithTimeUpdatedAt(u model.TokenUsage, cost float64, logTS time.Time, filePath string, deviceID string, updatedAtTS time.Time, superseded bool) error {
-	return insertUsageWithTimeUpdatedAtExec(d.conn, u, cost, logTS, filePath, deviceID, updatedAtTS, superseded)
+	return insertUsageWithTimeUpdatedAtExec(d.conn, u, cost, logTS, filePath, deviceID, updatedAtTS, superseded, false)
 }
 
 func insertUsageWithTimeExec(e sqlExecer, u model.TokenUsage, cost float64, logTS time.Time, filePath string, deviceID string, superseded bool) error {
-	return insertUsageWithTimeUpdatedAtExec(e, u, cost, logTS, filePath, deviceID, time.Now().UTC(), superseded)
+	return insertUsageWithTimeUpdatedAtExec(e, u, cost, logTS, filePath, deviceID, time.Now().UTC(), superseded, true)
 }
-func insertUsageWithTimeUpdatedAtExec(e sqlExecer, u model.TokenUsage, cost float64, logTS time.Time, filePath string, deviceID string, updatedAtTS time.Time, superseded bool) error {
+
+func applySessionWatermarkExec(e sqlExecer, u model.TokenUsage, cost float64, deviceID string) (model.TokenUsage, float64, bool, error) {
+	baseUUID := baseCumulativeSessionUUID(u.UUID)
+	var wIn, wCached, wCC, wOut, wTimedOut, gen int
+	var wDur int64
+	var wCost float64
+	err := e.QueryRow(`
+		SELECT input_tokens, cached_tokens, cache_creation_tokens, output_tokens,
+			duration_ms, timed_output_tokens, cost_usd, generation
+		FROM session_watermarks
+		WHERE device_id = ? AND uuid = ?
+	`, deviceID, baseUUID).Scan(&wIn, &wCached, &wCC, &wOut, &wDur, &wTimedOut, &wCost, &gen)
+	if errors.Is(err, sql.ErrNoRows) {
+		return u, cost, false, nil
+	}
+	if err != nil {
+		return u, cost, false, err
+	}
+
+	deltaIn := u.InputTokens - wIn
+	if deltaIn < 0 {
+		deltaIn = 0
+	}
+	deltaCached := u.CachedTokens - wCached
+	if deltaCached < 0 {
+		deltaCached = 0
+	}
+	deltaCC := u.CacheCreationTokens - wCC
+	if deltaCC < 0 {
+		deltaCC = 0
+	}
+	deltaOut := u.OutputTokens - wOut
+	if deltaOut < 0 {
+		deltaOut = 0
+	}
+	deltaDur := u.DurationMS - wDur
+	if deltaDur < 0 {
+		deltaDur = 0
+	}
+	deltaTimedOut := u.TimedOutputTokens - wTimedOut
+	if deltaTimedOut < 0 {
+		deltaTimedOut = 0
+	}
+	deltaCost := cost - wCost
+	if deltaCost < 0 {
+		deltaCost = 0
+	}
+
+	if deltaIn == 0 && deltaCached == 0 && deltaCC == 0 && deltaOut == 0 && deltaDur == 0 && deltaCost <= 1e-12 {
+		return u, cost, true, nil
+	}
+
+	u.InputTokens = deltaIn
+	u.CachedTokens = deltaCached
+	u.CacheCreationTokens = deltaCC
+	u.OutputTokens = deltaOut
+	u.DurationMS = deltaDur
+	u.TimedOutputTokens = deltaTimedOut
+	u.UUID = fmt.Sprintf("%s%s%d", baseUUID, sessionEpochMarker, gen)
+	return u, deltaCost, false, nil
+}
+
+func insertUsageWithTimeUpdatedAtExec(e sqlExecer, u model.TokenUsage, cost float64, logTS time.Time, filePath string, deviceID string, updatedAtTS time.Time, superseded bool, applyWatermark bool) error {
 	if updatedAtTS.IsZero() {
 		updatedAtTS = time.Now().UTC()
+	}
+	if applyWatermark && !superseded && isCumulativeSessionUUID(u.UUID) {
+		adjusted, adjustedCost, skip, err := applySessionWatermarkExec(e, u, cost, deviceID)
+		if err != nil {
+			return err
+		}
+		if skip {
+			return nil
+		}
+		u = adjusted
+		cost = adjustedCost
 	}
 	durationMS, timedOutputTokens := normalizeTiming(u)
 	logTimestamp := formatLogTimestamp(logTS)
@@ -131,11 +398,13 @@ func insertUsageWithTimeUpdatedAtExec(e sqlExecer, u model.TokenUsage, cost floa
 	}
 	if u.UUID != "" {
 		query := `
-		INSERT INTO usage_records (uuid, log_timestamp, updated_at, source, model, project, input_tokens, cached_tokens, cache_creation_tokens, output_tokens, duration_ms, timed_output_tokens, cost_usd, file_path, device_id, superseded)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO usage_records (uuid, log_timestamp, updated_at, source, model, raw_model, model_enum, project, input_tokens, cached_tokens, cache_creation_tokens, output_tokens, duration_ms, timed_output_tokens, cost_usd, file_path, device_id, superseded)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(device_id, uuid) WHERE uuid IS NOT NULL AND uuid != '' DO UPDATE SET
 			source = excluded.source,
 			model = excluded.model,
+			raw_model = CASE WHEN excluded.raw_model != '' THEN excluded.raw_model ELSE usage_records.raw_model END,
+			model_enum = CASE WHEN excluded.model_enum != '' THEN excluded.model_enum ELSE usage_records.model_enum END,
 			log_timestamp = excluded.log_timestamp,
 			updated_at = excluded.updated_at,
 			project = excluded.project,
@@ -154,7 +423,7 @@ func insertUsageWithTimeUpdatedAtExec(e sqlExecer, u model.TokenUsage, cost floa
 			superseded = excluded.superseded
 		WHERE julianday(excluded.updated_at) >= julianday(COALESCE(usage_records.updated_at, usage_records.timestamp, usage_records.log_timestamp))
 		`
-		_, err := e.Exec(query, u.UUID, logTimestamp, updatedAt, u.Source, u.Model, u.Project, u.InputTokens, u.CachedTokens, u.CacheCreationTokens, u.OutputTokens, durationMS, timedOutputTokens, cost, filePath, deviceID, supersededValue)
+		_, err := e.Exec(query, u.UUID, logTimestamp, updatedAt, u.Source, u.Model, u.RawModel, u.ModelEnum, u.Project, u.InputTokens, u.CachedTokens, u.CacheCreationTokens, u.OutputTokens, durationMS, timedOutputTokens, cost, filePath, deviceID, supersededValue)
 		return err
 	}
 
@@ -169,10 +438,10 @@ func insertUsageWithTimeUpdatedAtExec(e sqlExecer, u model.TokenUsage, cost floa
 	}
 
 	query := `
-	INSERT OR IGNORE INTO usage_records (log_timestamp, updated_at, source, model, project, input_tokens, cached_tokens, cache_creation_tokens, output_tokens, duration_ms, timed_output_tokens, cost_usd, file_path, device_id, superseded)
-	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	INSERT OR IGNORE INTO usage_records (log_timestamp, updated_at, source, model, raw_model, model_enum, project, input_tokens, cached_tokens, cache_creation_tokens, output_tokens, duration_ms, timed_output_tokens, cost_usd, file_path, device_id, superseded)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
-	_, err := e.Exec(query, logTimestamp, updatedAt, u.Source, u.Model, u.Project, u.InputTokens, u.CachedTokens, u.CacheCreationTokens, u.OutputTokens, durationMS, timedOutputTokens, cost, filePath, deviceID, supersededValue)
+	_, err := e.Exec(query, logTimestamp, updatedAt, u.Source, u.Model, u.RawModel, u.ModelEnum, u.Project, u.InputTokens, u.CachedTokens, u.CacheCreationTokens, u.OutputTokens, durationMS, timedOutputTokens, cost, filePath, deviceID, supersededValue)
 	return err
 }
 
@@ -218,8 +487,6 @@ func hasNewerSupersededLegacyRecordExec(e sqlExecer, u model.TokenUsage, logTime
 	return exists == 1, nil
 }
 
-// UpsertSyncRecord applies a LAN synchronization record, including tombstone-like
-// superseded markers for legacy rows that do not have UUIDs.
 // SupersedeLegacyUsageBySourceFilePathsAndDevices hides legacy no-UUID rows
 // matching exact source, file path, and device IDs. Empty path/device lists are
 // no-ops. Rows are retained for audit and recovery.
@@ -256,8 +523,6 @@ func (d *DB) SupersedeLegacyUsageBySourceFilePathsAndDevices(source string, file
 
 // SupersedeUsageBySourceFilePathDeviceUUIDPrefix hides active rows from a
 // superseded source that used different UUIDs for the same underlying usage.
-// SupersedeUsageBySourceFilePathDeviceUUIDPrefix hides active rows from a
-// superseded source that used different UUIDs for the same underlying usage.
 func (d *DB) SupersedeUsageBySourceFilePathDeviceUUIDPrefix(source string, filePath string, deviceID string, uuidPrefix string) (int64, error) {
 	if source == "" || filePath == "" || deviceID == "" || uuidPrefix == "" {
 		return 0, nil
@@ -272,8 +537,6 @@ func (d *DB) SupersedeUsageBySourceFilePathDeviceUUIDPrefix(source string, fileP
 	return result.RowsAffected()
 }
 
-// QueryPeriodStatsSince returns total cost and token breakdown since the given time.
-// source filters by source column (e.g. "Claude Code", "Gemini CLI"); empty means all.
 // DeduplicateExisting removes duplicate usage records, keeping the one with the lowest rowid.
 // Returns the number of rows removed.
 func (d *DB) DeduplicateExisting() (int64, error) {
@@ -290,7 +553,6 @@ func (d *DB) DeduplicateExisting() (int64, error) {
 	return result.RowsAffected()
 }
 
-// SetDeviceAlias sets or updates the display name for a device ID.
 // RawExec executes a raw SQL statement. Exposed for testing only.
 func (d *DB) RawExec(query string, args ...interface{}) error {
 	_, err := d.conn.Exec(query, args...)

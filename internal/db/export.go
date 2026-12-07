@@ -18,19 +18,30 @@ var csvHeader = []string{
 // required on import.
 var requiredCSVHeader = csvHeader[:10]
 
-// ExportCSV writes all usage records as CSV to w.
+// ExportCSV writes all active usage (cold hourly rollups + hot usage_records) as CSV to w.
 // If deviceID is non-empty and not "all", only that device's records are exported.
 // Returns the number of rows written.
 func (d *DB) ExportCSV(w io.Writer, deviceID string) (int, error) {
-	query := `SELECT log_timestamp, source, model, input_tokens, cached_tokens, cache_creation_tokens, output_tokens, cost_usd, file_path, device_id, duration_ms, timed_output_tokens
+	coldQuery := `SELECT replace(hour_bucket, ' ', 'T') || ':00:00Z' AS log_timestamp,
+		source, model, input_tokens, cached_tokens, cache_creation_tokens, output_tokens,
+		cost_usd, 'rollup:' || COALESCE(project, 'Default') AS file_path, device_id,
+		duration_ms, timed_output_tokens, 0 AS ord_tier, rowid AS ord_id
+		FROM usage_hourly_rollups WHERE ` + activeUsagePredicate
+	hotQuery := `SELECT log_timestamp,
+		source, model, input_tokens, cached_tokens, cache_creation_tokens, output_tokens,
+		cost_usd, file_path, device_id,
+		duration_ms, timed_output_tokens, 1 AS ord_tier, id AS ord_id
 		FROM usage_records WHERE ` + activeUsagePredicate
-	var args []interface{}
 
+	var args []interface{}
 	if deviceID != "" && deviceID != "all" {
-		query += " AND device_id = ?"
-		args = append(args, deviceID)
+		coldQuery += " AND device_id = ?"
+		hotQuery += " AND device_id = ?"
+		args = append(args, deviceID, deviceID)
 	}
-	query += " ORDER BY julianday(log_timestamp), id"
+	query := `SELECT log_timestamp, source, model, input_tokens, cached_tokens, cache_creation_tokens, output_tokens, cost_usd, file_path, device_id, duration_ms, timed_output_tokens
+		FROM (` + coldQuery + ` UNION ALL ` + hotQuery + `)
+		ORDER BY julianday(log_timestamp), ord_tier, ord_id`
 
 	rows, err := d.readConn.Query(query, args...)
 	if err != nil {

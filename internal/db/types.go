@@ -60,4 +60,17 @@ type UsageRecord struct {
 	CostUSD             float64
 }
 
-// QueryUsageRecords returns individual usage records since the given time.
+// ModelVariantKey groups model variants under their owning source and canonical model.
+type ModelVariantKey struct {
+	Source string
+	Model  string
+}
+
+// ArchiveResult summarizes one ArchiveColdUsage compaction pass.
+type ArchiveResult struct {
+	ArchivedRows      int64
+	PurgedSuperseded  int64
+	RollupBuckets     int64
+	VariantBuckets    int64
+	WatermarksUpdated int64
+}

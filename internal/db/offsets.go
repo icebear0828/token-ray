@@ -130,11 +130,18 @@ func (d *DB) HasRecordsNeedingProjectBackfill() (bool, error) {
 	return exists == 1, nil
 }
 
-// HasZeroCostUsageRecords checks with an indexed LIMIT 1 query whether any
-// active non-zero-token usage rows currently have a $0 (or non-positive) cost.
+// HasZeroCostUsageRecords checks whether any active non-zero-token usage rows
+// in either the hot table or cold rollups currently have a $0 (or non-positive) cost.
 func (d *DB) HasZeroCostUsageRecords() (bool, error) {
 	var exists int
 	err := d.readConn.QueryRow("SELECT 1 FROM usage_records WHERE " + activeUsagePredicate + " AND cost_usd <= 0 AND (input_tokens > 0 OR cached_tokens > 0 OR cache_creation_tokens > 0 OR output_tokens > 0) LIMIT 1").Scan(&exists)
+	if err == nil && exists == 1 {
+		return true, nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	err = d.readConn.QueryRow("SELECT 1 FROM usage_hourly_rollups WHERE " + activeUsagePredicate + " AND cost_usd <= 0 AND (input_tokens > 0 OR cached_tokens > 0 OR cache_creation_tokens > 0 OR output_tokens > 0) LIMIT 1").Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

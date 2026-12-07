@@ -113,6 +113,9 @@ func main() {
 		case "dedup":
 			runDedup()
 			return
+		case "compact", "archive":
+			runCompact(*deviceID)
+			return
 		case "repair-history":
 			// Handled after calculator/database initialization.
 		}
@@ -338,7 +341,13 @@ func main() {
 	// Background scan loop. Sources own their own incremental cadence; the
 	// JSONL runner does a full directory walk once a minute and cheap
 	// known-file scans in between.
+	// On first upgrade (before migration:hot-cold-tier-v1 is set), run the
+	// initial scan first so Antigravity convdb backfill UPSERTs existing rows
+	// in-place before folding >48h rows into cold rollups and running VACUUM.
+	migrationDone := make(chan struct{})
+	bgWG.Add(1)
 	go func() {
+		defer bgWG.Done()
 		scanAll := func() {
 			for _, src := range registry.All() {
 				if err := src.Scan(ctx, sink); err != nil {
@@ -347,9 +356,19 @@ func main() {
 			}
 		}
 		scanAll()
-		switch *syncMode {
-		case "once":
+		if ctx.Err() == nil {
+			if res, ran, err := runStartupHotColdMigration(database, *deviceID, statsCache, time.Now().UTC().Add(-db.DefaultHotRetention)); err != nil {
+				log.Printf("Hot-cold storage migration failed: %v", err)
+			} else if ran {
+				fmt.Printf("🧊 Migrated cold storage: archived %d rows into %d rollup buckets (%d variant buckets), purged %d stale tombstones.\n",
+					res.ArchivedRows, res.RollupBuckets, res.VariantBuckets, res.PurgedSuperseded)
+			}
+		}
+		close(migrationDone)
+		if *syncMode == "once" {
 			return
+		}
+		switch *syncMode {
 		case "fsnotify":
 			ticker := time.NewTicker(30 * time.Second)
 			defer ticker.Stop()
@@ -378,6 +397,19 @@ func main() {
 			}
 		}
 	}()
+
+	if *syncMode != "once" {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			select {
+			case <-ctx.Done():
+				return
+			case <-migrationDone:
+			}
+			runPeriodicArchiver(ctx, database, statsCache, db.DefaultHotRetention, time.Hour)
+		}()
+	}
 
 	// Background goroutine shared by web/gui modes: persist remote LAN events.
 	// Local usage is already written by the source sink.

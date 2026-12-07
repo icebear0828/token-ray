@@ -349,3 +349,82 @@ func assertApprox(t *testing.T, got float64, want float64) {
 		t.Fatalf("expected %.3f, got %.3f", want, got)
 	}
 }
+
+func TestBuildStatsAttachesScopedAntigravityModelVariantsAcrossHotAndCold(t *testing.T) {
+	database := testutil.NewTestDB(t)
+	defer database.Close()
+	calc := testutil.NewTestCalc(t)
+
+	now := time.Now().UTC()
+	oldTS := now.Add(-72 * time.Hour)
+	hotTS := now.Add(-30 * time.Minute)
+
+	// Cold Antigravity variant
+	if err := database.RawExec(
+		`INSERT INTO usage_records (uuid, log_timestamp, updated_at, source, model, raw_model, model_enum, project, input_tokens, cached_tokens, cache_creation_tokens, output_tokens, cost_usd, file_path, device_id, superseded)
+		 VALUES ('agy:c1:1', ?, ?, 'Antigravity', 'gemini-3.8-flash', 'gemini-3.8-flash-n', 'MODEL_PLACEHOLDER_M319', 'proj', 2000, 1000, 0, 200, 0.40, 'agy-db://c1', 'local', 0)`,
+		oldTS.Format("2006-01-02T15:04:05.000000000Z"),
+		oldTS.Format("2006-01-02T15:04:05.000000000Z"),
+	); err != nil {
+		t.Fatal(err)
+	}
+	// Hot Antigravity variant
+	if err := database.InsertUsageWithTime(model.TokenUsage{
+		Source: "Antigravity", Model: "gemini-3.8-flash", RawModel: "gemini-3.8-flash-n", ModelEnum: "MODEL_PLACEHOLDER_M319",
+		Project: "proj", InputTokens: 1000, CachedTokens: 500, OutputTokens: 100, UUID: "agy:c2:1",
+	}, 0.20, hotTS, "agy-db://c2", "local"); err != nil {
+		t.Fatal(err)
+	}
+	// Non-Antigravity model (must NOT have variants)
+	if err := database.InsertUsageWithTime(model.TokenUsage{
+		Source: "Claude Code", Model: "claude-opus-4-7", Project: "proj",
+		InputTokens: 500, OutputTokens: 50, UUID: "claude:1",
+	}, 1.00, hotTS, "/claude.jsonl", "local"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := database.ArchiveColdUsage(now.Add(-48 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	// ALL window should merge cold + hot variants (2 events, 3000 input, $0.60).
+	full, err := dashboard.BuildStats(database, calc, "local", "", "ALL", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var agyModel, claudeModel *model.ModelStats
+	for i := range full.Sources {
+		for j := range full.Sources[i].Models {
+			m := &full.Sources[i].Models[j]
+			if full.Sources[i].Name == "Antigravity" && m.Model == "gemini-3.8-flash" {
+				agyModel = m
+			}
+			if full.Sources[i].Name == "Claude Code" && m.Model == "claude-opus-4-7" {
+				claudeModel = m
+			}
+		}
+	}
+	if agyModel == nil || len(agyModel.Variants) != 1 {
+		t.Fatalf("expected 1 Antigravity variant in ALL stats, got %+v", agyModel)
+	}
+	v := agyModel.Variants[0]
+	if v.RawModel != "gemini-3.8-flash-n" || v.ModelEnum != "MODEL_PLACEHOLDER_M319" || v.Events != 2 || v.InputTokens != 3000 || math.Abs(v.CostUSD-0.60) > 1e-9 {
+		t.Fatalf("unexpected merged ALL variant: %+v", v)
+	}
+	if claudeModel == nil || len(claudeModel.Variants) != 0 {
+		t.Fatalf("expected no variants on Claude Code model, got %+v", claudeModel)
+	}
+
+	// 1h details window should only include the hot event (1 event, 1000 input, $0.20).
+	details1h, err := dashboard.BuildStatsDetails(database, calc, "local", "Antigravity", "1h", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(details1h.Sources) != 1 || len(details1h.Sources[0].Models) != 1 || len(details1h.Sources[0].Models[0].Variants) != 1 {
+		t.Fatalf("expected 1h details variant, got %+v", details1h.Sources)
+	}
+	v1h := details1h.Sources[0].Models[0].Variants[0]
+	if v1h.Events != 1 || v1h.InputTokens != 1000 || math.Abs(v1h.CostUSD-0.20) > 1e-9 {
+		t.Fatalf("unexpected 1h scoped variant: %+v", v1h)
+	}
+}

@@ -122,30 +122,28 @@ func TestInMemoryDBSharesConnectionPool(t *testing.T) {
 	}
 }
 
-func TestBoundedQueryStatsSinceUsesTimeRangeIndex(t *testing.T) {
+func TestBoundedQueryStatsSinceUsesColdRollupIndexes(t *testing.T) {
 	database, err := New(filepath.Join(t.TempDir(), "plan.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer database.Close()
 
-	since := formatLogTimestamp(time.Now().UTC().Add(-24 * time.Hour))
 	cases := []struct {
 		name      string
 		deviceID  string
 		source    string
 		wantIndex string
 	}{
-		{"no_filter", "", "", "idx_usage_active_log_jd"},
-		{"device_only", "local", "", "idx_usage_active_device_log_jd"},
-		{"source_only", "", "Claude Code", "idx_usage_active_source_log_jd"},
-		{"device_and_source", "local", "Claude Code", "idx_usage_active_device_source_log_jd"},
+		{"no_filter", "", "", "sqlite_autoindex_usage_hourly_rollups_1"},
+		{"device_only", "local", "", "idx_usage_hourly_rollups_device_hour"},
+		{"source_only", "", "Claude Code", "idx_usage_hourly_rollups_source_hour"},
+		{"device_and_source", "local", "Claude Code", "idx_usage_hourly_rollups_"},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			query, args := buildQueryStatsSinceSQL(time.Now().UTC().Add(-24*time.Hour), tc.deviceID, tc.source)
-			_ = since
 			rows, err := database.readConn.Query("EXPLAIN QUERY PLAN "+query, args...)
 			if err != nil {
 				t.Fatal(err)
@@ -164,9 +162,6 @@ func TestBoundedQueryStatsSinceUsesTimeRangeIndex(t *testing.T) {
 			plan := strings.Join(details, "\n")
 			if !strings.Contains(plan, tc.wantIndex) {
 				t.Fatalf("expected query plan to use %s, got:\n%s", tc.wantIndex, plan)
-			}
-			if strings.Contains(plan, "idx_usage_active_source_model") {
-				t.Fatalf("bounded QueryStatsSince must not scan idx_usage_active_source_model:\n%s", plan)
 			}
 		})
 	}

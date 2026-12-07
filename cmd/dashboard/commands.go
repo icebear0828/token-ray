@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 func openDB() (*db.DB, *applock.Lock) {
@@ -86,4 +87,38 @@ func runDedup() {
 		log.Fatalf("Dedup failed: %v", err)
 	}
 	fmt.Printf("✅ Removed %d duplicate records\n", removed)
+}
+
+func runCompact(deviceID string) {
+	database, lock := openDB()
+	defer lock.Release()
+	defer database.Close()
+
+	res, superseded, err := runCompactDB(database, deviceID, time.Now().UTC().Add(-db.DefaultHotRetention))
+	if err != nil {
+		log.Fatalf("Compact failed: %v", err)
+	}
+	if superseded > 0 {
+		fmt.Printf("🧹 Superseded %d legacy local Antigravity RPC rows\n", superseded)
+	}
+	fmt.Printf("✅ Compact complete: archived %d rows into %d rollup buckets (%d variant buckets), purged %d stale tombstones\n",
+		res.ArchivedRows, res.RollupBuckets, res.VariantBuckets, res.PurgedSuperseded)
+}
+
+func runCompactDB(database *db.DB, deviceID string, cutoff time.Time) (db.ArchiveResult, int64, error) {
+	superseded, err := supersedeLocalLegacyAntigravityRPC(database, deviceID)
+	if err != nil {
+		return db.ArchiveResult{}, 0, err
+	}
+	res, err := database.ArchiveColdUsage(cutoff)
+	if err != nil {
+		return db.ArchiveResult{}, superseded, err
+	}
+	if err := database.CompactAndVacuum(); err != nil {
+		return res, superseded, err
+	}
+	if err := database.SetOffset(db.HotColdTierMigrationKey, 1); err != nil {
+		return res, superseded, err
+	}
+	return res, superseded, nil
 }

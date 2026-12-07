@@ -360,7 +360,13 @@ func cloneStatsResponse(stats *model.StatsResponse) *model.StatsResponse {
 	clone.Sources = make([]model.SourceStats, len(stats.Sources))
 	for i, source := range stats.Sources {
 		clone.Sources[i] = source
-		clone.Sources[i].Models = append([]model.ModelStats(nil), source.Models...)
+		clone.Sources[i].Models = make([]model.ModelStats, len(source.Models))
+		for j, m := range source.Models {
+			clone.Sources[i].Models[j] = m
+			if len(m.Variants) > 0 {
+				clone.Sources[i].Models[j].Variants = append([]model.ModelVariant(nil), m.Variants...)
+			}
+		}
 	}
 	return &clone
 }

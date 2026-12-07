@@ -97,17 +97,19 @@ func BuildStatsWithCache(cache *StatsCache, database *db.DB, calc *calculator.Ca
 		granularity string
 		dailyCosts  []model.DailyCostBucket
 		stats       []db.ModelStat
+		variants    map[db.ModelVariantKey][]model.ModelVariant
 		deviceInfos []model.DeviceInfo
 		projects    []model.ProjectStat
 		errShared   error
 		errDaily    error
 		errStats    error
+		errVariants error
 		errDevices  error
 		errProjects error
 	)
 
 	var wg sync.WaitGroup
-	wg.Add(5)
+	wg.Add(6)
 	go func() {
 		defer wg.Done()
 		shared, errShared = getSharedSummary(cache, database, now, deviceID, source)
@@ -122,6 +124,10 @@ func BuildStatsWithCache(cache *StatsCache, database *db.DB, calc *calculator.Ca
 	}()
 	go func() {
 		defer wg.Done()
+		variants, errVariants = database.QueryModelVariantsSince(since, deviceID, source)
+	}()
+	go func() {
+		defer wg.Done()
 		deviceInfos, errDevices = getDeviceInfos(cache, database)
 	}()
 	go func() {
@@ -130,13 +136,13 @@ func BuildStatsWithCache(cache *StatsCache, database *db.DB, calc *calculator.Ca
 	}()
 	wg.Wait()
 
-	for _, err := range []error{errShared, errDaily, errStats, errDevices, errProjects} {
+	for _, err := range []error{errShared, errDaily, errStats, errVariants, errDevices, errProjects} {
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	sources := buildSourcesFromModelStats(stats, calc)
+	sources := buildSourcesFromModelStats(stats, variants, calc)
 
 	return &model.StatsResponse{
 		Periods: shared.Periods,
@@ -241,16 +247,22 @@ func BuildStatsDetails(database *db.DB, calc *calculator.Calculator, deviceID st
 
 	var (
 		stats       []db.ModelStat
+		variants    map[db.ModelVariantKey][]model.ModelVariant
 		projects    []model.ProjectStat
 		errStats    error
+		errVariants error
 		errProjects error
 	)
 
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		stats, errStats = database.QueryStatsSince(since, deviceID, source)
+	}()
+	go func() {
+		defer wg.Done()
+		variants, errVariants = database.QueryModelVariantsSince(since, deviceID, source)
 	}()
 	go func() {
 		defer wg.Done()
@@ -261,11 +273,14 @@ func BuildStatsDetails(database *db.DB, calc *calculator.Calculator, deviceID st
 	if errStats != nil {
 		return nil, errStats
 	}
+	if errVariants != nil {
+		return nil, errVariants
+	}
 	if errProjects != nil {
 		return nil, errProjects
 	}
 
-	sources := buildSourcesFromModelStats(stats, calc)
+	sources := buildSourcesFromModelStats(stats, variants, calc)
 
 	return &model.StatsResponse{
 		Sources:  sources,
@@ -558,7 +573,7 @@ func fillCalendarHeatmap(start time.Time, days int, buckets []model.CalendarHeat
 	return filled
 }
 
-func buildSourcesFromModelStats(stats []db.ModelStat, calc *calculator.Calculator) []model.SourceStats {
+func buildSourcesFromModelStats(stats []db.ModelStat, variants map[db.ModelVariantKey][]model.ModelVariant, calc *calculator.Calculator) []model.SourceStats {
 	sources := make([]model.SourceStats, 0, 8)
 	for _, s := range stats {
 		idx := -1
@@ -577,6 +592,12 @@ func buildSourcesFromModelStats(stats []db.ModelStat, calc *calculator.Calculato
 		}
 		src := &sources[idx]
 		price, _ := calc.GetModelPrice(s.Model)
+		var modelVariants []model.ModelVariant
+		if len(variants) > 0 {
+			if v := variants[db.ModelVariantKey{Source: s.Source, Model: s.Model}]; len(v) > 0 {
+				modelVariants = append([]model.ModelVariant(nil), v...)
+			}
+		}
 		src.Models = append(src.Models, model.ModelStats{
 			Model:                  s.Model,
 			Events:                 s.Events,
@@ -593,6 +614,7 @@ func buildSourcesFromModelStats(stats []db.ModelStat, calc *calculator.Calculato
 			CachedPricePerM:        price.CachedPricePerM,
 			CacheCreationPricePerM: price.CacheCreationPricePerM,
 			OutputPricePerM:        price.OutputPricePerM,
+			Variants:               modelVariants,
 		})
 		src.TotalInput += s.InputTokens
 		src.TotalCached += s.CachedTokens

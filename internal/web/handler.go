@@ -125,6 +125,9 @@ func NewHandlerWithDeps(database *db.DB, calc *calculator.Calculator, wInst *wat
 	mux.HandleFunc("/api/sync/pull", syncAuthMiddleware(token, func(w http.ResponseWriter, r *http.Request) {
 		handleSyncPull(w, r, database)
 	}))
+	mux.HandleFunc("/api/sync/rollups", syncAuthMiddleware(token, func(w http.ResponseWriter, r *http.Request) {
+		handleSyncRollups(w, r, database)
+	}))
 
 	mux.HandleFunc("/api/pause", authMiddleware(token, func(w http.ResponseWriter, r *http.Request) {
 		handlePause(w, r, wInst)
