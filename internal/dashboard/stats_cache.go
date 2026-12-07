@@ -24,9 +24,8 @@ type sharedStatsKey struct {
 }
 
 type sharedStatsValue struct {
-	Periods         []model.PeriodCost
-	CalendarHeatmap []model.CalendarHeatmapBucket
-	ToolShare       []model.ToolShareBucket
+	Periods   []model.PeriodCost
+	ToolShare []model.ToolShareBucket
 }
 
 type sharedStatsEntry struct {
@@ -337,9 +336,8 @@ func (c *StatsCache) Clear() {
 
 func cloneSharedStatsValue(val sharedStatsValue) sharedStatsValue {
 	return sharedStatsValue{
-		Periods:         append([]model.PeriodCost(nil), val.Periods...),
-		CalendarHeatmap: append([]model.CalendarHeatmapBucket(nil), val.CalendarHeatmap...),
-		ToolShare:       append([]model.ToolShareBucket(nil), val.ToolShare...),
+		Periods:   append([]model.PeriodCost(nil), val.Periods...),
+		ToolShare: append([]model.ToolShareBucket(nil), val.ToolShare...),
 	}
 }
 

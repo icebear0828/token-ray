@@ -655,13 +655,18 @@ func hourlyRollupBucketExpression(granularity string) string {
 	}
 }
 
-// QueryCalendarHeatmapBuckets returns non-empty daily token buckets for a calendar heatmap.
+// QueryCalendarHeatmapBuckets returns non-empty daily token buckets for a
+// calendar heatmap. A zero startInclusive means no lower bound (used by ALL).
 func (d *DB) QueryCalendarHeatmapBuckets(startInclusive time.Time, endExclusive time.Time, deviceID string, source string) ([]model.CalendarHeatmapBucket, error) {
-	if isHourAligned(startInclusive) && isHourAligned(endExclusive) {
+	if isHourAligned(endExclusive) && (startInclusive.IsZero() || isHourAligned(startInclusive)) {
 		query := `SELECT substr(hour_bucket, 1, 10) AS d, COALESCE(SUM(input_tokens + output_tokens), 0), COALESCE(SUM(cost_usd), 0), COALESCE(SUM(events), 0)
 			FROM usage_hourly_totals
-			WHERE hour_bucket >= ? AND hour_bucket < ?`
-		args := []interface{}{formatHourBucket(startInclusive), formatHourBucket(endExclusive)}
+			WHERE hour_bucket < ?`
+		args := []interface{}{formatHourBucket(endExclusive)}
+		if !startInclusive.IsZero() {
+			query += " AND hour_bucket >= ?"
+			args = append(args, formatHourBucket(startInclusive))
+		}
 		if deviceID != "" && deviceID != "all" {
 			query += " AND device_id = ?"
 			args = append(args, deviceID)
@@ -691,8 +696,12 @@ func (d *DB) QueryCalendarHeatmapBuckets(startInclusive time.Time, endExclusive 
 
 	hotQuery := `SELECT date(log_timestamp) AS d, input_tokens + output_tokens AS tokens, cost_usd, 1 AS events
 		FROM usage_records
-		WHERE ` + activeUsagePredicate + ` AND julianday(log_timestamp) >= julianday(?) AND julianday(log_timestamp) < julianday(?)`
-	args := []interface{}{formatLogTimestamp(startInclusive), formatLogTimestamp(endExclusive)}
+		WHERE ` + activeUsagePredicate + ` AND julianday(log_timestamp) < julianday(?)`
+	args := []interface{}{formatLogTimestamp(endExclusive)}
+	if !startInclusive.IsZero() {
+		hotQuery += " AND julianday(log_timestamp) >= julianday(?)"
+		args = append(args, formatLogTimestamp(startInclusive))
+	}
 	if deviceID != "" && deviceID != "all" {
 		hotQuery += " AND device_id = ?"
 		args = append(args, deviceID)
@@ -704,8 +713,12 @@ func (d *DB) QueryCalendarHeatmapBuckets(startInclusive time.Time, endExclusive 
 
 	coldQuery := `SELECT substr(hour_bucket, 1, 10) AS d, input_tokens + output_tokens AS tokens, cost_usd, events
 		FROM usage_hourly_rollups
-		WHERE ` + activeUsagePredicate + ` AND hour_bucket >= ? AND hour_bucket < ?`
-	args = append(args, formatHourBucket(startInclusive.UTC().Truncate(time.Hour)), coldEndBucketExclusive(endExclusive))
+		WHERE ` + activeUsagePredicate + ` AND hour_bucket < ?`
+	args = append(args, coldEndBucketExclusive(endExclusive))
+	if !startInclusive.IsZero() {
+		coldQuery += " AND hour_bucket >= ?"
+		args = append(args, formatHourBucket(startInclusive.UTC().Truncate(time.Hour)))
+	}
 	if deviceID != "" && deviceID != "all" {
 		coldQuery += " AND device_id = ?"
 		args = append(args, deviceID)
@@ -929,7 +942,8 @@ func (d *DB) QueryStatsSince(since time.Time, deviceID string, source string) ([
 // QueryModelVariantsSince returns per-(source, model) variant rollups scoped to
 // the requested time window, device, and source, merging hot usage_records and
 // cold usage_model_variants. Only Antigravity records with non-empty raw_model
-// or model_enum produce variants.
+// produce variants, grouped strictly by (source, model, raw_model) so effort
+// tier enums never split a single raw model into fake variants.
 func (d *DB) QueryModelVariantsSince(since time.Time, deviceID string, source string) (map[ModelVariantKey][]model.ModelVariant, error) {
 	result := make(map[ModelVariantKey][]model.ModelVariant)
 	if source != "" && source != antigravitySourceName {
@@ -937,13 +951,13 @@ func (d *DB) QueryModelVariantsSince(since time.Time, deviceID string, source st
 	}
 
 	hot := `
-		SELECT source, model, COALESCE(raw_model, '') AS raw_model, COALESCE(model_enum, '') AS model_enum,
+		SELECT source, model, TRIM(raw_model) AS raw_model, TRIM(COALESCE(model_enum, '')) AS model_enum,
 			1 AS events, input_tokens, cached_tokens, cache_creation_tokens, output_tokens,
 			cost_usd, COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', log_timestamp), '') AS last_seen
 		FROM usage_records
 		WHERE ` + activeUsagePredicate + `
 			AND source = '` + antigravitySourceName + `'
-			AND (COALESCE(raw_model, '') != '' OR COALESCE(model_enum, '') != '')`
+			AND TRIM(COALESCE(raw_model, '')) != ''`
 	var args []interface{}
 	if !since.IsZero() {
 		hot += " AND julianday(log_timestamp) >= julianday(?)"
@@ -955,13 +969,13 @@ func (d *DB) QueryModelVariantsSince(since time.Time, deviceID string, source st
 	}
 
 	cold := `
-		SELECT source, model, COALESCE(raw_model, '') AS raw_model, COALESCE(model_enum, '') AS model_enum,
+		SELECT source, model, TRIM(raw_model) AS raw_model, TRIM(COALESCE(model_enum, '')) AS model_enum,
 			events, input_tokens, cached_tokens, cache_creation_tokens, output_tokens,
 			cost_usd, COALESCE(last_seen, '') AS last_seen
 		FROM usage_model_variants
 		WHERE ` + activeUsagePredicate + `
 			AND source = '` + antigravitySourceName + `'
-			AND (COALESCE(raw_model, '') != '' OR COALESCE(model_enum, '') != '')`
+			AND TRIM(COALESCE(raw_model, '')) != ''`
 	if !since.IsZero() {
 		cold += " AND hour_bucket >= ?"
 		args = append(args, formatHourBucket(since.UTC().Truncate(time.Hour)))
@@ -972,7 +986,11 @@ func (d *DB) QueryModelVariantsSince(since time.Time, deviceID string, source st
 	}
 
 	query := `
-		SELECT source, model, raw_model, model_enum,
+		SELECT source, model, raw_model,
+			CASE
+				WHEN COUNT(DISTINCT NULLIF(model_enum, '')) = 1 THEN COALESCE(MAX(NULLIF(model_enum, '')), '')
+				ELSE ''
+			END AS model_enum,
 			COALESCE(SUM(events), 0),
 			COALESCE(SUM(input_tokens), 0),
 			COALESCE(SUM(cached_tokens), 0),
@@ -981,8 +999,8 @@ func (d *DB) QueryModelVariantsSince(since time.Time, deviceID string, source st
 			COALESCE(SUM(cost_usd), 0),
 			COALESCE(MAX(last_seen), '')
 		FROM (` + hot + ` UNION ALL ` + cold + `)
-		GROUP BY source, model, raw_model, model_enum
-		ORDER BY source ASC, model ASC, SUM(cost_usd) DESC, SUM(events) DESC, raw_model ASC, model_enum ASC
+		GROUP BY source, model, raw_model
+		ORDER BY source ASC, model ASC, SUM(events) DESC, SUM(cost_usd) DESC, raw_model ASC
 	`
 
 	rows, err := d.readConn.Query(query, args...)

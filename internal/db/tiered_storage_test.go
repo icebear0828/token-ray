@@ -333,6 +333,14 @@ func TestTieredStorageArchiveColdUsagePreservesAllQueries(t *testing.T) {
 	if _, hasClaude := afterVariantsAll[db.ModelVariantKey{Source: "Claude Code", Model: "claude-opus-4-7"}]; hasClaude {
 		t.Fatalf("non-Antigravity model must not have variants: %+v", afterVariantsAll)
 	}
+	neonKey := db.ModelVariantKey{Source: "Antigravity", Model: "gemini-4-neon"}
+	if len(afterVariantsAll[neonKey]) != 1 {
+		t.Fatalf("expected gemini-4-neon M535+M532 to collapse into 1 raw_model entry, got %+v", afterVariantsAll[neonKey])
+	}
+	neonVar := afterVariantsAll[neonKey][0]
+	if neonVar.RawModel != "gemini-4-neon" || neonVar.ModelEnum != "" || neonVar.Events != 2 || neonVar.InputTokens != 4500 || neonVar.CachedTokens != 2000 || neonVar.OutputTokens != 600 || math.Abs(neonVar.CostUSD-1.25) > 1e-9 {
+		t.Fatalf("unexpected collapsed gemini-4-neon variant: %+v", neonVar)
+	}
 
 	// Verify charts match!
 	afterDaily, err := database.QueryDailyCostBuckets(
@@ -1085,6 +1093,105 @@ func TestUpsertSyncRecordPreventsHotAfterColdResurrectionAndLegacyCodexDoubleCou
 			t.Fatalf("v1.15 #epoch:1 codex sync delta under-counted: got in=%d out=%d cost=%f, want 1600/180/$1.75", in2, out2, cost2)
 		}
 	})
+}
+
+func TestQueryModelVariantsGroupingAndEmptyRawExclusion(t *testing.T) {
+	database, err := db.New(filepath.Join(t.TempDir(), "variants_group.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	now := time.Date(2026, 12, 7, 15, 30, 0, 0, time.UTC)
+	old1 := now.Add(-72 * time.Hour)
+	old2 := now.Add(-60 * time.Hour)
+	hot1 := now.Add(-30 * time.Minute)
+	hot2 := now.Add(-10 * time.Minute)
+
+	insertAt := func(uuid, modelName, rawModel, modelEnum string, in, cached, cc, out int, cost float64, ts time.Time) {
+		t.Helper()
+		if err := database.RawExec(
+			`INSERT INTO usage_records (
+				uuid, log_timestamp, updated_at, source, model, raw_model, model_enum, project,
+				input_tokens, cached_tokens, cache_creation_tokens, output_tokens,
+				cost_usd, file_path, device_id, superseded
+			) VALUES (?, ?, ?, 'Antigravity', ?, ?, ?, 'proj', ?, ?, ?, ?, ?, 'agy-db://c', 'local', 0)`,
+			uuid,
+			ts.UTC().Format("2006-01-02T15:04:05.000000000Z"),
+			ts.UTC().Format("2006-01-02T15:04:05.000000000Z"),
+			modelName, rawModel, modelEnum, in, cached, cc, out, cost,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// gemini-4-neon split across 3 effort enums (cold + hot) -> must collapse to 1 row with empty ModelEnum.
+	insertAt("agy:n1", "gemini-4-neon", "gemini-4-neon", "MODEL_PLACEHOLDER_M535", 1000, 400, 10, 100, 0.30, old1)
+	insertAt("agy:n2", "gemini-4-neon", "gemini-4-neon", "MODEL_PLACEHOLDER_M532", 2000, 800, 20, 200, 0.60, old2)
+	insertAt("agy:n3", "gemini-4-neon", "gemini-4-neon", "MODEL_PLACEHOLDER_M533", 500, 200, 5, 50, 0.15, hot1)
+
+	// gemini-3.8-flash:
+	// - empty & whitespace raw_model with enum M318 (cold + hot) -> must be EXCLUDED.
+	insertAt("agy:f0-cold", "gemini-3.8-flash", "", "MODEL_PLACEHOLDER_M318", 9999, 0, 0, 999, 9.99, old1)
+	insertAt("agy:f0-hot", "gemini-3.8-flash", "   ", "MODEL_PLACEHOLDER_M318", 8888, 0, 0, 888, 8.88, hot1)
+	// - gemini-3.8-flash-n across M319 (cold) + M318 (hot) -> collapse to 1 row, ModelEnum == "".
+	insertAt("agy:fn1", "gemini-3.8-flash", "gemini-3.8-flash-n", "MODEL_PLACEHOLDER_M319", 1200, 300, 0, 120, 0.25, old1)
+	insertAt("agy:fn2", "gemini-3.8-flash", "gemini-3.8-flash-n", "MODEL_PLACEHOLDER_M318", 800, 200, 0, 80, 0.15, hot2)
+	insertAt("agy:fn3", "gemini-3.8-flash", "gemini-3.8-flash-n", "MODEL_PLACEHOLDER_M319", 500, 100, 0, 50, 0.10, hot1)
+	// - gemini-3.8-flash sharing single non-empty enum M300 (cold + hot) -> keep ModelEnum == "MODEL_PLACEHOLDER_M300".
+	insertAt("agy:fb1", "gemini-3.8-flash", "gemini-3.8-flash", "MODEL_PLACEHOLDER_M300", 600, 100, 0, 60, 0.50, old2)
+	insertAt("agy:fb2", "gemini-3.8-flash", "gemini-3.8-flash", "MODEL_PLACEHOLDER_M300", 400, 50, 0, 40, 0.40, hot1)
+
+	// Single non-empty enum combined with empty enum -> keep the single distinct non-empty enum.
+	insertAt("agy:o1", "orchestrator", "gemini-pro-orchestrator-neon", "MODEL_PLACEHOLDER_M537", 300, 0, 0, 30, 0.05, old1)
+	insertAt("agy:o2", "orchestrator", "gemini-pro-orchestrator-neon", "", 200, 0, 0, 20, 0.03, hot1)
+
+	// Archive >48h rows to verify hot+cold UNION ALL grouping parity.
+	if _, err := database.ArchiveColdUsage(now.Add(-48 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	variants, err := database.QueryModelVariantsSince(time.Time{}, "local", "Antigravity")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. gemini-4-neon: 1 merged row, empty ModelEnum, summed counters, max last_seen.
+	neon := variants[db.ModelVariantKey{Source: "Antigravity", Model: "gemini-4-neon"}]
+	if len(neon) != 1 {
+		t.Fatalf("expected 1 collapsed gemini-4-neon variant, got %+v", neon)
+	}
+	if neon[0].RawModel != "gemini-4-neon" || neon[0].ModelEnum != "" ||
+		neon[0].Events != 3 || neon[0].InputTokens != 3500 || neon[0].CachedTokens != 1400 ||
+		neon[0].CacheCreationTokens != 35 || neon[0].OutputTokens != 350 ||
+		math.Abs(neon[0].CostUSD-1.05) > 1e-9 || neon[0].LastSeen != hot1.UTC().Format(time.RFC3339) {
+		t.Fatalf("unexpected collapsed gemini-4-neon variant: %+v", neon[0])
+	}
+
+	// 2. gemini-3.8-flash: 2 rows (no empty raw_model!), sorted by events DESC (3 then 2).
+	flash := variants[db.ModelVariantKey{Source: "Antigravity", Model: "gemini-3.8-flash"}]
+	if len(flash) != 2 {
+		t.Fatalf("expected 2 merged gemini-3.8-flash variants without empty raw_model, got %+v", flash)
+	}
+	if flash[0].RawModel != "gemini-3.8-flash-n" || flash[0].ModelEnum != "" ||
+		flash[0].Events != 3 || flash[0].InputTokens != 2500 || flash[0].CachedTokens != 600 ||
+		flash[0].OutputTokens != 250 || math.Abs(flash[0].CostUSD-0.50) > 1e-9 ||
+		flash[0].LastSeen != hot2.UTC().Format(time.RFC3339) {
+		t.Fatalf("unexpected first gemini-3.8-flash variant: %+v", flash[0])
+	}
+	if flash[1].RawModel != "gemini-3.8-flash" || flash[1].ModelEnum != "MODEL_PLACEHOLDER_M300" ||
+		flash[1].Events != 2 || flash[1].InputTokens != 1000 || flash[1].CachedTokens != 150 ||
+		flash[1].OutputTokens != 100 || math.Abs(flash[1].CostUSD-0.90) > 1e-9 ||
+		flash[1].LastSeen != hot1.UTC().Format(time.RFC3339) {
+		t.Fatalf("unexpected second gemini-3.8-flash variant: %+v", flash[1])
+	}
+
+	// 3. orchestrator: single distinct non-empty enum preserved when merged with empty enum.
+	orch := variants[db.ModelVariantKey{Source: "Antigravity", Model: "orchestrator"}]
+	if len(orch) != 1 || orch[0].RawModel != "gemini-pro-orchestrator-neon" ||
+		orch[0].ModelEnum != "MODEL_PLACEHOLDER_M537" || orch[0].Events != 2 {
+		t.Fatalf("unexpected orchestrator variant: %+v", orch)
+	}
 }
 
 func assertModelStatsEqual(t *testing.T, label string, before, after []db.ModelStat) {

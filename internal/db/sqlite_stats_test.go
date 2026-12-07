@@ -689,3 +689,91 @@ func TestQueryPeriodStatsBucketsEquivalenceAndEdgeCases(t *testing.T) {
 		t.Fatalf("ALL timing mismatch: %+v", gotAllFilters[3])
 	}
 }
+
+func TestQueryCalendarHeatmapBucketsZeroStartAndSubHourBounds(t *testing.T) {
+	database, err := db.New(filepath.Join(t.TempDir(), "heatmap_zero.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	now := time.Date(2026, 12, 7, 15, 30, 0, 0, time.UTC)
+	tomorrow := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	oldTS := time.Date(2025, 1, 15, 10, 0, 0, 0, time.UTC)
+	midTS := time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)
+	sameDayEarly := now.Add(-3 * time.Hour)
+	recentTS := now.Add(-20 * time.Minute)
+	exactNowTS := now
+
+	insertRaw := func(uuid, src, dev string, in, out int, cost float64, ts time.Time, sup int) {
+		t.Helper()
+		if err := database.RawExec(
+			`INSERT INTO usage_records (uuid, log_timestamp, updated_at, source, model, project, input_tokens, cached_tokens, cache_creation_tokens, output_tokens, cost_usd, file_path, device_id, superseded)
+			 VALUES (?, ?, ?, ?, 'm', 'p', ?, 0, 0, ?, ?, '/f.jsonl', ?, ?)`,
+			uuid,
+			ts.UTC().Format("2006-01-02T15:04:05.000000000Z"),
+			ts.UTC().Format("2006-01-02T15:04:05.000000000Z"),
+			src, in, out, cost, dev, sup,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	insertRaw("old-1", "Claude Code", "dev1", 1000, 100, 1.00, oldTS, 0)
+	insertRaw("old-sup", "Claude Code", "dev1", 9999, 999, 9.99, oldTS, 1)
+	insertRaw("mid-1", "Codex", "dev1", 2000, 200, 2.00, midTS, 0)
+	insertRaw("mid-other-dev", "Codex", "dev2", 3000, 300, 3.00, midTS, 0)
+	insertRaw("today-early", "Claude Code", "dev1", 400, 40, 0.40, sameDayEarly, 0)
+	insertRaw("today-recent", "Claude Code", "dev1", 500, 50, 0.50, recentTS, 0)
+	insertRaw("today-now", "Claude Code", "dev1", 600, 60, 0.60, exactNowTS, 0)
+
+	// Archive >48h rows so zero-start spans both cold rollups and hot records.
+	if _, err := database.ArchiveColdUsage(now.Add(-48 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Zero start + hour-aligned end (usage_hourly_totals fast path), scoped to dev1.
+	allBuckets, err := database.QueryCalendarHeatmapBuckets(time.Time{}, tomorrow, "dev1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(allBuckets) != 3 {
+		t.Fatalf("expected 3 active days for ALL dev1, got %+v", allBuckets)
+	}
+	if allBuckets[0].Date != "2025-01-15" || allBuckets[0].Tokens != 1100 || allBuckets[0].Events != 1 || math.Abs(allBuckets[0].Cost-1.00) > 1e-9 {
+		t.Fatalf("unexpected 2025-01-15 bucket: %+v", allBuckets[0])
+	}
+	if allBuckets[1].Date != "2026-10-20" || allBuckets[1].Tokens != 2200 || allBuckets[1].Events != 1 || math.Abs(allBuckets[1].Cost-2.00) > 1e-9 {
+		t.Fatalf("unexpected 2026-10-20 bucket: %+v", allBuckets[1])
+	}
+	if allBuckets[2].Date != "2026-12-07" || allBuckets[2].Tokens != 1650 || allBuckets[2].Events != 3 || math.Abs(allBuckets[2].Cost-1.50) > 1e-9 {
+		t.Fatalf("unexpected 2026-12-07 bucket: %+v", allBuckets[2])
+	}
+
+	// 2. Zero start + source filter.
+	codexAll, err := database.QueryCalendarHeatmapBuckets(time.Time{}, tomorrow, "dev1", "Codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(codexAll) != 1 || codexAll[0].Date != "2026-10-20" || codexAll[0].Tokens != 2200 {
+		t.Fatalf("expected only 2026-10-20 Codex bucket, got %+v", codexAll)
+	}
+
+	// 3. Zero start + non-hour-aligned end (hot UNION ALL cold fallback path).
+	allFallback, err := database.QueryCalendarHeatmapBuckets(time.Time{}, now.Add(time.Millisecond), "dev1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(allFallback) != 3 || allFallback[0].Date != "2025-01-15" || allFallback[2].Events != 3 {
+		t.Fatalf("unexpected zero-start fallback buckets: %+v", allFallback)
+	}
+
+	// 4. Sub-hour 1h window [now-1h, now+1ms] must exclude same-day -3h row and include -20m and exact now rows.
+	oneHour, err := database.QueryCalendarHeatmapBuckets(now.Add(-time.Hour), now.Add(time.Millisecond), "dev1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(oneHour) != 1 || oneHour[0].Date != "2026-12-07" || oneHour[0].Events != 2 || oneHour[0].Tokens != 1210 || math.Abs(oneHour[0].Cost-1.10) > 1e-9 {
+		t.Fatalf("expected 1h bucket with 2 events (1210 tokens, $1.10), got %+v", oneHour)
+	}
+}

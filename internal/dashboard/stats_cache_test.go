@@ -307,7 +307,7 @@ func TestStatsCacheReusesPeriodInvariantSlicesAcrossPeriods(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// First call warms period-invariant sub-cache (periods, 30d heatmap, 30d tool_share, devices) for ("all", "").
+	// First call warms period-invariant sub-cache (periods, 30d tool_share, devices) for ("all", "").
 	s30d, err := dashboard.BuildStatsSummaryWithCache(cache, database, calc, "all", "", "30d", false)
 	if err != nil {
 		t.Fatal(err)
@@ -319,11 +319,12 @@ func TestStatsCacheReusesPeriodInvariantSlicesAcrossPeriods(t *testing.T) {
 	// Mutate returned slices to ensure isolation from cached copies.
 	s30d.Periods[0].Label = "MUTATED"
 	s30d.Devices[0].DisplayName = "MUTATED"
+	s30d.Charts.ToolShare[0].Source = "MUTATED"
 	s30d.Charts.CalendarHeatmap[0].Date = "MUTATED"
 
 	// Insert a new row on a new device WITHOUT clearing cache: switching period 30d -> 7d -> 24h -> ALL
-	// must reuse the cached period-invariant slices (periods/heatmap/tool_share/devices) while
-	// still building period-specific daily_costs & sources for each period.
+	// must reuse the cached period-invariant slices (periods/tool_share/devices) while
+	// still building period-specific daily_costs, calendar_heatmap, & sources for each period.
 	if err := database.InsertUsageWithTime(
 		model.TokenUsage{Source: "Codex", Model: "gpt-5.5", InputTokens: 500, OutputTokens: 50, UUID: "inv-2"},
 		1.00, ts, "/b.jsonl", "dev2",
@@ -331,22 +332,38 @@ func TestStatsCacheReusesPeriodInvariantSlicesAcrossPeriods(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	wantHeatmapLen := map[string]int{
+		"7d":  7,
+		"24h": 2,
+	}
 	for _, period := range []string{"7d", "24h", "ALL"} {
 		resp, err := dashboard.BuildStatsSummaryWithCache(cache, database, calc, "all", "", period, false)
 		if err != nil {
 			t.Fatalf("BuildStatsSummaryWithCache(%s): %v", period, err)
 		}
-		if resp.Periods[0].Label == "MUTATED" || resp.Devices[0].DisplayName == "MUTATED" {
+		if resp.Periods[0].Label == "MUTATED" || resp.Devices[0].DisplayName == "MUTATED" || resp.Charts.ToolShare[0].Source == "MUTATED" {
 			t.Fatalf("period %s returned mutated cached slice", period)
 		}
 		// Cached period-invariant devices still has 1 device (dev1) because Clear() wasn't called yet.
 		if len(resp.Devices) != 1 || resp.Devices[0].ID != "dev1" {
 			t.Fatalf("expected period %s to reuse cached devices [dev1], got %+v", period, resp.Devices)
 		}
+		// Cached period-invariant tool_share still has 1 source (Claude Code) because Clear() wasn't called yet.
+		if len(resp.Charts.ToolShare) != 1 || resp.Charts.ToolShare[0].Source != "Claude Code" {
+			t.Fatalf("expected period %s to reuse cached tool_share [Claude Code], got %+v", period, resp.Charts.ToolShare)
+		}
 		// Cached periods ALL still reflects $2.00 (not $3.00).
 		allP := resp.Periods[len(resp.Periods)-1]
 		if allP.Cost != 2.00 {
 			t.Fatalf("expected period %s to reuse cached periods (ALL=$2.00), got %+v", period, allP)
+		}
+		// CalendarHeatmap is period-scoped (NOT stuck at 30 days from sharedStatsValue).
+		if want, ok := wantHeatmapLen[period]; ok {
+			if len(resp.Charts.CalendarHeatmap) != want {
+				t.Fatalf("expected period %s heatmap len=%d, got %d", period, want, len(resp.Charts.CalendarHeatmap))
+			}
+		} else if len(resp.Charts.CalendarHeatmap) > 2 {
+			t.Fatalf("expected ALL heatmap for 2h-old records to span 1-2 days, got %d", len(resp.Charts.CalendarHeatmap))
 		}
 	}
 
@@ -377,6 +394,64 @@ func TestStatsCacheReusesPeriodInvariantSlicesAcrossPeriods(t *testing.T) {
 	}
 	if len(afterTTL.Devices) != 3 {
 		t.Fatalf("expected 3 devices after TTL expiry, got %+v", afterTTL.Devices)
+	}
+}
+
+func TestStatsCacheCachesPeriodScopedCalendarHeatmapPerKey(t *testing.T) {
+	now := time.Date(2026, 5, 10, 12, 0, 0, 0, time.UTC)
+	cache := dashboard.NewStatsCacheWithClock(30*time.Second, func() time.Time { return now })
+
+	database := testutil.NewTestDB(t)
+	defer database.Close()
+	calc := testutil.NewTestCalc(t)
+
+	ts := time.Now().UTC().Add(-2 * time.Hour)
+	if err := database.InsertUsageWithTime(
+		model.TokenUsage{Source: "Codex", Model: "gpt-5.5", InputTokens: 1000, OutputTokens: 100, UUID: "hm-1"},
+		1.00, ts, "/a.jsonl", "dev1",
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	getFor := func(period, detail string) (*model.StatsResponse, int) {
+		builds := 0
+		resp, err := cache.Get(dashboard.StatsCacheKey{
+			DeviceID: "dev1",
+			Source:   "Codex",
+			Period:   period,
+			Detail:   detail,
+		}, func() (*model.StatsResponse, error) {
+			builds++
+			if detail == "summary" {
+				return dashboard.BuildStatsSummaryWithCache(cache, database, calc, "dev1", "Codex", period, false)
+			}
+			return dashboard.BuildStatsWithCache(cache, database, calc, "dev1", "Codex", period, false)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp, builds
+	}
+
+	r7d, b1 := getFor("7d", "summary")
+	r30d, b2 := getFor("30d", "summary")
+	r3mo, b3 := getFor("3mo", "full")
+	if b1 != 1 || b2 != 1 || b3 != 1 {
+		t.Fatalf("expected initial misses for distinct keys, got builds=(%d,%d,%d)", b1, b2, b3)
+	}
+	if len(r7d.Charts.CalendarHeatmap) != 7 || len(r30d.Charts.CalendarHeatmap) != 30 || len(r3mo.Charts.CalendarHeatmap) != 90 {
+		t.Fatalf("unexpected period-scoped heatmap lengths: 7d=%d 30d=%d 3mo=%d",
+			len(r7d.Charts.CalendarHeatmap), len(r30d.Charts.CalendarHeatmap), len(r3mo.Charts.CalendarHeatmap))
+	}
+
+	// Mutating returned heatmap must not corrupt cached entry.
+	r7d.Charts.CalendarHeatmap[0].Date = "MUTATED"
+	r7dAgain, bHit := getFor("7d", "summary")
+	if bHit != 0 {
+		t.Fatalf("expected cache hit for 7d summary, got %d builds", bHit)
+	}
+	if len(r7dAgain.Charts.CalendarHeatmap) != 7 || r7dAgain.Charts.CalendarHeatmap[0].Date == "MUTATED" {
+		t.Fatalf("expected isolated 7d heatmap cache hit, got %+v", r7dAgain.Charts.CalendarHeatmap[0])
 	}
 }
 
