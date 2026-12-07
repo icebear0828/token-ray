@@ -101,6 +101,30 @@ func TestNormalizeModelName(t *testing.T) {
 		{"gemini-2.0-flash-thinking-preview", "gemini-2.0-flash"},
 		{"gemini-2.0-flash-preview-thinking", "gemini-2.0-flash"},
 		{"claude-sonnet-4-5-preview-thinking-20251101", "claude-sonnet-4-5"},
+		// Single-letter internal rollout variant suffixes
+		{"gemini-3.8-flash-n", "gemini-3.8-flash"},
+		{"gemini-3-flash-a", "gemini-3-flash"},
+		{"gemini-3-flash-b", "gemini-3-flash"},
+		{"gemini-3-flash-c", "gemini-3-flash"},
+		{"gemini-3-flash-d", "gemini-3-flash"},
+		{"gemini-4-neon-x", "gemini-4-neon"},
+		// Reasoning effort / tier suffixes
+		{"gemini-4-neon-xhigh", "gemini-4-neon"},
+		{"claude-opus-5-5-high", "claude-opus-5-5"},
+		{"claude-sonnet-5-5-medium", "claude-sonnet-5-5"},
+		{"gemini-3.5-flash-low", "gemini-3.5-flash"},
+		{"gemini-3.5-flash-extra-low", "gemini-3.5-flash"},
+		// Combined suffixes + dates
+		{"gemini-3.8-flash-n-20261201", "gemini-3.8-flash"},
+		{"claude-opus-5-5-thinking-high-20261201", "claude-opus-5-5"},
+		{"gemini-4-neon-xhigh-preview", "gemini-4-neon"},
+		// Non-variant endings must remain untouched
+		{"claude-opus-4-6", "claude-opus-4-6"},
+		{"gpt-oss-120b", "gpt-oss-120b"},
+		{"deepseek-r1", "deepseek-r1"},
+		{"a-b", "a-b"},
+		{"-n", "-n"},
+		{"-high", "-high"},
 	}
 	for _, tc := range cases {
 		got := calculator.NormalizeModelName(tc.input)
@@ -132,6 +156,42 @@ func TestCalculateCostFallbackNormalization(t *testing.T) {
 				"cached_price_per_m": 0.10,
 				"cache_creation_price_per_m": 0.00,
 				"output_price_per_m": 2.00
+			},
+			"gemini-3-pro": {
+				"input_price_per_m": 2.00,
+				"cached_price_per_m": 0.20,
+				"cache_creation_price_per_m": 0.00,
+				"output_price_per_m": 12.00
+			},
+			"gemini-3-pro-high": {
+				"input_price_per_m": 4.00,
+				"cached_price_per_m": 0.40,
+				"cache_creation_price_per_m": 0.00,
+				"output_price_per_m": 18.00
+			},
+			"gemini-3.8-flash": {
+				"input_price_per_m": 0.50,
+				"cached_price_per_m": 0.05,
+				"cache_creation_price_per_m": 0.00,
+				"output_price_per_m": 3.00
+			},
+			"gemini-4-neon": {
+				"input_price_per_m": 2.50,
+				"cached_price_per_m": 0.25,
+				"cache_creation_price_per_m": 0.00,
+				"output_price_per_m": 15.00
+			},
+			"claude-opus-4-6": {
+				"input_price_per_m": 5.00,
+				"cached_price_per_m": 0.50,
+				"cache_creation_price_per_m": 6.25,
+				"output_price_per_m": 25.00
+			},
+			"claude-opus-5-5": {
+				"input_price_per_m": 15.00,
+				"cached_price_per_m": 1.50,
+				"cache_creation_price_per_m": 18.75,
+				"output_price_per_m": 75.00
 			}
 		}
 	}`
@@ -231,6 +291,71 @@ func TestCalculateCostFallbackNormalization(t *testing.T) {
 		}
 		if cost != 0 {
 			t.Errorf("unknown model cost = %f, want 0", cost)
+		}
+	})
+
+	t.Run("exact match beats effort suffix stripping", func(t *testing.T) {
+		// gemini-3-pro-high has its own pricing entry ($4) distinct from gemini-3-pro ($2).
+		cost, err := calc.CalculateCost("gemini-3-pro-high", 1_000_000, 0, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cost != 4.00 {
+			t.Errorf("gemini-3-pro-high exact match cost = %f, want 4.00", cost)
+		}
+		// Progressive strip: gemini-3-pro-high-n -> gemini-3-pro-high ($4), NOT gemini-3-pro ($2).
+		cost, err = calc.CalculateCost("gemini-3-pro-high-n", 1_000_000, 0, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cost != 4.00 {
+			t.Errorf("gemini-3-pro-high-n progressive fallback cost = %f, want 4.00", cost)
+		}
+		// Effort variant without exact entry falls back to base model: gemini-3-pro-xhigh -> gemini-3-pro ($2).
+		cost, err = calc.CalculateCost("gemini-3-pro-xhigh", 1_000_000, 0, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cost != 2.00 {
+			t.Errorf("gemini-3-pro-xhigh fallback cost = %f, want 2.00", cost)
+		}
+	})
+
+	t.Run("exact match preserved for numeric version model", func(t *testing.T) {
+		cost, err := calc.CalculateCost("claude-opus-4-6", 1_000_000, 0, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cost != 5.00 {
+			t.Errorf("claude-opus-4-6 exact match cost = %f, want 5.00", cost)
+		}
+	})
+
+	t.Run("single-letter and effort variant suffixes fall back to base price", func(t *testing.T) {
+		cases := []struct {
+			model string
+			want  float64
+		}{
+			{"gemini-3.8-flash-n", 0.50},
+			{"gemini-3.8-flash-a", 0.50},
+			{"gemini-3.8-flash-b", 0.50},
+			{"gemini-3.8-flash-c", 0.50},
+			{"gemini-3.8-flash-d", 0.50},
+			{"gemini-3.8-flash-extra-low", 0.50},
+			{"gemini-3.8-flash-low", 0.50},
+			{"gemini-3.8-flash-medium", 0.50},
+			{"gemini-4-neon-xhigh", 2.50},
+			{"claude-opus-5-5-high", 15.00},
+			{"claude-opus-5-5-thinking-high", 15.00},
+		}
+		for _, tc := range cases {
+			cost, err := calc.CalculateCost(tc.model, 1_000_000, 0, 0, 0)
+			if err != nil {
+				t.Fatalf("CalculateCost(%q): %v", tc.model, err)
+			}
+			if cost != tc.want {
+				t.Errorf("CalculateCost(%q) = %f, want %f", tc.model, cost, tc.want)
+			}
 		}
 	})
 }
