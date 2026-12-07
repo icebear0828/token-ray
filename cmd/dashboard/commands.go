@@ -110,7 +110,7 @@ func runCompactDB(database *db.DB, deviceID string, cutoff time.Time) (db.Archiv
 	if err != nil {
 		return db.ArchiveResult{}, 0, err
 	}
-	res, err := database.ArchiveColdUsage(cutoff)
+	res, err := database.ArchiveColdUsageWithUpdatedCutoff(cutoff, time.Time{})
 	if err != nil {
 		return db.ArchiveResult{}, superseded, err
 	}

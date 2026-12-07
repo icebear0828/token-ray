@@ -521,3 +521,81 @@ func TestSyncWithPeerPullsRollupsAndVariantsAndIgnoresLegacy404(t *testing.T) {
 		}
 	})
 }
+
+func TestSyncRollupsKeepsZeroCursorUntilRowsArrive(t *testing.T) {
+	database, _ := testutil.NewTestDBAndCalc(t)
+	defer database.Close()
+
+	now := time.Now().UTC()
+	olderUpdatedAt := now.Add(-2 * time.Hour)
+	poll := 0
+	var seenSince []string
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/sync/pull" {
+			_ = json.NewEncoder(w).Encode(model.SyncPullResponse{})
+			return
+		}
+		if r.URL.Path != "/api/sync/rollups" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Query().Get("device_id") != "remote" {
+			_ = json.NewEncoder(w).Encode(model.SyncRollupsResponse{})
+			return
+		}
+		seenSince = append(seenSince, r.URL.Query().Get("since"))
+		poll++
+		if poll == 1 {
+			// Poll 1: peer has not archived rollups yet -> empty response.
+			_ = json.NewEncoder(w).Encode(model.SyncRollupsResponse{})
+			return
+		}
+		// Poll 2: peer now exposes rollups with updated_at = now - 2h.
+		if sinceStr := r.URL.Query().Get("since"); sinceStr != "" {
+			if parsed, err := time.Parse(time.RFC3339Nano, sinceStr); err == nil && parsed.After(olderUpdatedAt) {
+				_ = json.NewEncoder(w).Encode(model.SyncRollupsResponse{})
+				return
+			}
+		}
+		_ = json.NewEncoder(w).Encode(model.SyncRollupsResponse{
+			Rollups: []model.SyncRollupRecord{{
+				HourBucket: "2026-11-05 08", DeviceID: "remote", Source: "Antigravity", Model: "gemini-3.8-flash", Project: "proj",
+				Events: 1, InputTokens: 777, OutputTokens: 77, CostUSD: 0.77, UpdatedAt: olderUpdatedAt,
+			}},
+			NextUpdatedAt: olderUpdatedAt,
+			NextAfterID:   1,
+			Variants: []model.SyncVariantRollupRecord{{
+				HourBucket: "2026-11-05 08", DeviceID: "remote", Source: "Antigravity", Model: "gemini-3.8-flash",
+				RawModel: "gemini-3.8-flash-n", ModelEnum: "MODEL_PLACEHOLDER_M319",
+				Events: 1, InputTokens: 777, OutputTokens: 77, CostUSD: 0.77,
+				LastSeen: "2026-11-05T08:15:00Z", UpdatedAt: olderUpdatedAt,
+			}},
+			VariantNextUpdatedAt: olderUpdatedAt,
+			VariantNextAfterID:   1,
+		})
+	}))
+	defer server.Close()
+
+	l := New("local", 19100)
+	peer := testPeerFromServerURL(t, server.URL)
+	l.RecordPeer(peer.ID, peer.IP, peer.HTTPPort)
+	cursors := make(map[string]syncCursor)
+
+	// Poll 1 (empty)
+	l.syncWithPeer(peer.ID, peer, database, "", cursors)
+	// Poll 2 (now has rollup with older updated_at = now - 2h)
+	l.syncWithPeer(peer.ID, peer, database, "", cursors)
+
+	if len(seenSince) < 2 || seenSince[1] != "" {
+		t.Fatalf("expected second poll after empty rollup response to keep empty since cursor, got %+v", seenSince)
+	}
+	cost, in, _, _, out, err := database.QueryPeriodStatsAll("remote", "Antigravity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in != 777 || out != 77 || cost < 0.76 || cost > 0.78 {
+		t.Fatalf("expected older rollup to be synced on second poll, got in=%d out=%d cost=%f", in, out, cost)
+	}
+}

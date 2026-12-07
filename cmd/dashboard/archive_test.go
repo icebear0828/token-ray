@@ -177,12 +177,11 @@ func TestRunCompactDBArchivesVacuumsAndSetsMigrationKey(t *testing.T) {
 	defer database.Close()
 
 	oldTS := time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
-	if err := database.RawExec(
-		`INSERT INTO usage_records (uuid, log_timestamp, updated_at, source, model, project, input_tokens, cached_tokens, cache_creation_tokens, output_tokens, cost_usd, file_path, device_id, superseded)
-		 VALUES ('old-1', ?, ?, 'Claude Code', 'claude-opus-4-7', 'proj', 1500, 0, 0, 150, 1.50, '/c.jsonl', 'local', 0)`,
-		oldTS.Format("2006-01-02T15:04:05.000000000Z"),
-		oldTS.Format("2006-01-02T15:04:05.000000000Z"),
-	); err != nil {
+	// Insert via InsertUsageWithTime so updated_at is NOW (simulating freshly backfilled/repaired history).
+	if err := database.InsertUsageWithTime(model.TokenUsage{
+		Source: "Claude Code", Model: "claude-opus-4-7", Project: "proj",
+		InputTokens: 1500, OutputTokens: 150, UUID: "old-1",
+	}, 1.50, oldTS, "/c.jsonl", "local"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -191,7 +190,7 @@ func TestRunCompactDBArchivesVacuumsAndSetsMigrationKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	if res.ArchivedRows != 1 {
-		t.Fatalf("expected 1 archived row, got %+v", res)
+		t.Fatalf("expected 1 freshly backfilled old row archived by compact, got %+v", res)
 	}
 	done, err := database.GetOffset(db.HotColdTierMigrationKey)
 	if err != nil || done != 1 {

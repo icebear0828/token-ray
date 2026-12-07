@@ -3,11 +3,16 @@ package db
 import (
 	"ai-flight-dashboard/internal/model"
 	"database/sql"
+	"errors"
+	"strings"
 	"time"
 )
 
 // UpsertSyncRecord applies a LAN synchronization record, including tombstone-like
 // superseded markers for legacy rows that do not have UUIDs.
+// It blocks hot-after-cold resurrection when an equal-or-newer cold rollup already
+// covers the row's bucket, and subtracts archived session_watermarks for bare
+// cumulative codex-session:* rows relayed from legacy v1.14 peers.
 func (d *DB) UpsertSyncRecord(r model.SyncRecord) error {
 	deviceID := r.DeviceID
 	if deviceID == "" {
@@ -25,7 +30,42 @@ func (d *DB) UpsertSyncRecord(r model.SyncRecord) error {
 		}
 		return d.supersedeOrInsertLegacySyncRecord(u, r.CostUSD, r.FilePath, deviceID, updatedAt)
 	}
-	return d.insertUsageWithTimeUpdatedAt(u, r.CostUSD, u.Timestamp, r.FilePath, deviceID, updatedAt, false)
+	if !u.Timestamp.IsZero() {
+		covered, err := d.hasCoveringColdRollup(deviceID, u.Source, u.Model, u.Project, formatHourBucket(u.Timestamp), updatedAt)
+		if err != nil {
+			return err
+		}
+		if covered {
+			return nil
+		}
+	}
+	// Bare codex-session:<id> rows (without #epoch:N) come from legacy v1.14 peers
+	// carrying cumulative session totals; apply session_watermarks so resuming an
+	// archived session never double-counts. Modern v1.15 peers emit #epoch:N deltas
+	// that must be inserted as-is.
+	applyWatermark := isCumulativeSessionUUID(u.UUID) && !strings.Contains(u.UUID, sessionEpochMarker)
+	return insertUsageWithTimeUpdatedAtExec(d.conn, u, r.CostUSD, u.Timestamp, r.FilePath, deviceID, updatedAt, false, applyWatermark)
+}
+
+func (d *DB) hasCoveringColdRollup(deviceID, source, modelName, project, hourBucket string, updatedAt time.Time) (bool, error) {
+	var exists int
+	err := d.conn.QueryRow(`
+		SELECT 1 FROM usage_hourly_rollups
+		WHERE hour_bucket = ?
+			AND device_id = ?
+			AND source = ?
+			AND model = ?
+			AND project = ?
+			AND julianday(updated_at) >= julianday(?)
+		LIMIT 1
+	`, hourBucket, deviceID, source, modelName, project, formatLogTimestamp(updatedAt)).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return exists == 1, nil
 }
 
 func (d *DB) supersedeOrInsertLegacySyncRecord(u model.TokenUsage, cost float64, filePath string, deviceID string, updatedAtTS time.Time) error {

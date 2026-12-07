@@ -21,21 +21,35 @@ func baseCumulativeSessionUUID(uuid string) string {
 }
 
 // ArchiveColdUsage atomically folds active hot rows older than cutoff
-// (both log_timestamp < cutoffHour and updated_at < cutoff) into
-// usage_hourly_rollups, usage_model_variants (for Antigravity rows with
-// variant metadata), and session_watermarks (for cumulative codex-session:*
-// snapshots), deletes the archived rows and stale superseded rows from
-// usage_records, and keeps usage_source_totals / usage_hourly_totals exact.
+// (both log_timestamp < cutoffHour and updated_at < cutoff) into cold rollups.
+// Use ArchiveColdUsageWithUpdatedCutoff(logCutoff, time.Time{}) for initial
+// migration or explicit compaction so freshly backfilled historical rows are
+// archived immediately while recent superseded tombstones still remain for LAN sync.
 func (d *DB) ArchiveColdUsage(cutoff time.Time) (ArchiveResult, error) {
-	cutoffUTC := cutoff.UTC()
-	cutoffHour := formatHourBucket(cutoffUTC.Truncate(time.Hour))
-	cutoffTS := formatLogTimestamp(cutoffUTC)
+	return d.ArchiveColdUsageWithUpdatedCutoff(cutoff, cutoff)
+}
+
+// ArchiveColdUsageWithUpdatedCutoff atomically folds active hot rows older than
+// logCutoff (and older than updatedCutoff when non-zero) into usage_hourly_rollups,
+// usage_model_variants (for Antigravity rows with variant metadata), and
+// session_watermarks (for cumulative codex-session:* snapshots), deletes the
+// archived rows and stale superseded rows (updated_at < logCutoff) from
+// usage_records, and rebuilds usage_source_totals / usage_hourly_totals cleanly.
+func (d *DB) ArchiveColdUsageWithUpdatedCutoff(logCutoff, updatedCutoff time.Time) (ArchiveResult, error) {
+	logCutoffUTC := logCutoff.UTC()
+	cutoffHour := formatHourBucket(logCutoffUTC.Truncate(time.Hour))
+	logCutoffTS := formatLogTimestamp(logCutoffUTC)
 	nowTS := formatLogTimestamp(time.Now().UTC())
 
-	const activeArchiveWhere = activeUsagePredicate + `
+	activeArchiveWhere := activeUsagePredicate + `
 		AND strftime('%Y-%m-%d %H', log_timestamp) IS NOT NULL
-		AND strftime('%Y-%m-%d %H', log_timestamp) < ?
+		AND strftime('%Y-%m-%d %H', log_timestamp) < ?`
+	activeArgs := []interface{}{cutoffHour}
+	if !updatedCutoff.IsZero() {
+		activeArchiveWhere += `
 		AND julianday(COALESCE(updated_at, timestamp, log_timestamp)) < julianday(?)`
+		activeArgs = append(activeArgs, formatLogTimestamp(updatedCutoff.UTC()))
+	}
 
 	const supersededPurgeWhere = `COALESCE(superseded, 0) != 0
 		AND (strftime('%Y-%m-%d %H', log_timestamp) IS NULL OR strftime('%Y-%m-%d %H', log_timestamp) < ?)
@@ -45,13 +59,13 @@ func (d *DB) ArchiveColdUsage(cutoff time.Time) (ArchiveResult, error) {
 	var eligibleActive, eligibleSuperseded int64
 	if err := d.readConn.QueryRow(
 		"SELECT COUNT(*) FROM usage_records WHERE "+activeArchiveWhere,
-		cutoffHour, cutoffTS,
+		activeArgs...,
 	).Scan(&eligibleActive); err != nil {
 		return ArchiveResult{}, err
 	}
 	if err := d.readConn.QueryRow(
 		"SELECT COUNT(*) FROM usage_records WHERE "+supersededPurgeWhere,
-		cutoffHour, cutoffTS,
+		cutoffHour, logCutoffTS,
 	).Scan(&eligibleSuperseded); err != nil {
 		return ArchiveResult{}, err
 	}
@@ -72,6 +86,10 @@ func (d *DB) ArchiveColdUsage(cutoff time.Time) (ArchiveResult, error) {
 	var res ArchiveResult
 
 	if eligibleActive > 0 {
+		nowAndActiveArgs := make([]interface{}, 0, 1+len(activeArgs))
+		nowAndActiveArgs = append(nowAndActiveArgs, nowTS)
+		nowAndActiveArgs = append(nowAndActiveArgs, activeArgs...)
+
 		// 1. Record cumulative session watermarks (codex-session:*) BEFORE deleting hot rows.
 		wmResult, err := tx.Exec(`
 			INSERT INTO session_watermarks (
@@ -114,7 +132,7 @@ func (d *DB) ArchiveColdUsage(cutoff time.Time) (ArchiveResult, error) {
 				cost_usd = session_watermarks.cost_usd + excluded.cost_usd,
 				generation = session_watermarks.generation + 1,
 				archived_at = excluded.archived_at
-		`, nowTS, cutoffHour, cutoffTS)
+		`, nowAndActiveArgs...)
 		if err != nil {
 			return ArchiveResult{}, err
 		}
@@ -165,7 +183,7 @@ func (d *DB) ArchiveColdUsage(cutoff time.Time) (ArchiveResult, error) {
 				cost_usd = CASE WHEN usage_hourly_rollups.superseded != 0 THEN excluded.cost_usd ELSE usage_hourly_rollups.cost_usd + excluded.cost_usd END,
 				updated_at = excluded.updated_at,
 				superseded = 0
-		`, nowTS, cutoffHour, cutoffTS)
+		`, nowAndActiveArgs...)
 		if err != nil {
 			return ArchiveResult{}, err
 		}
@@ -219,7 +237,7 @@ func (d *DB) ArchiveColdUsage(cutoff time.Time) (ArchiveResult, error) {
 				END,
 				updated_at = excluded.updated_at,
 				superseded = 0
-		`, nowTS, cutoffHour, cutoffTS)
+		`, nowAndActiveArgs...)
 		if err != nil {
 			return ArchiveResult{}, err
 		}
@@ -228,7 +246,7 @@ func (d *DB) ArchiveColdUsage(cutoff time.Time) (ArchiveResult, error) {
 		// 4. Delete archived active rows from hot usage_records.
 		delActive, err := tx.Exec(
 			"DELETE FROM usage_records WHERE "+activeArchiveWhere,
-			cutoffHour, cutoffTS,
+			activeArgs...,
 		)
 		if err != nil {
 			return ArchiveResult{}, err
@@ -237,10 +255,10 @@ func (d *DB) ArchiveColdUsage(cutoff time.Time) (ArchiveResult, error) {
 	}
 
 	if eligibleSuperseded > 0 {
-		// 5. Purge stale superseded tombstones older than cutoff from usage_records.
+		// 5. Purge stale superseded tombstones older than logCutoff from usage_records.
 		delSup, err := tx.Exec(
 			"DELETE FROM usage_records WHERE "+supersededPurgeWhere,
-			cutoffHour, cutoffTS,
+			cutoffHour, logCutoffTS,
 		)
 		if err != nil {
 			return ArchiveResult{}, err
@@ -282,7 +300,9 @@ func (d *DB) CompactAndVacuum() error {
 
 // RunHotColdMigrationIfNeeded runs the one-time hot-cold tiering migration
 // gated by HotColdTierMigrationKey: drops obsolete heavy indexes, archives
-// rows older than cutoff, runs CompactAndVacuum, and marks the migration done.
+// ALL active rows older than cutoff (including freshly backfilled rows) while
+// preserving recent superseded tombstones, runs CompactAndVacuum, and marks
+// the migration done.
 func (d *DB) RunHotColdMigrationIfNeeded(cutoff time.Time) (ArchiveResult, bool, error) {
 	var done int64
 	err := d.readConn.QueryRow(
@@ -301,7 +321,7 @@ func (d *DB) RunHotColdMigrationIfNeeded(cutoff time.Time) (ArchiveResult, bool,
 	}
 	_, _ = d.conn.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
 
-	res, err := d.ArchiveColdUsage(cutoff)
+	res, err := d.ArchiveColdUsageWithUpdatedCutoff(cutoff, time.Time{})
 	if err != nil {
 		return ArchiveResult{}, false, err
 	}

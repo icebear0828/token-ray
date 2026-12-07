@@ -306,12 +306,9 @@ func (l *LAN) syncRollupsWithPeerScope(id string, peer PeerInfo, database *db.DB
 		}
 	}
 
-	if cursor.rollupUpdatedAt.IsZero() {
-		cursor.rollupUpdatedAt = time.Now().UTC().Add(-5 * time.Minute)
-	}
-	if cursor.variantUpdatedAt.IsZero() {
-		cursor.variantUpdatedAt = time.Now().UTC().Add(-5 * time.Minute)
-	}
+	// Keep empty rollup/variant cursors at zero until actual rows arrive so
+	// rollups with older updated_at (e.g. from peers still migrating or relayed
+	// from 3rd peers) are never skipped by an artificial now-5m cursor.
 	lastSync[cursorKey] = cursor
 	return true
 }

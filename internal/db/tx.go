@@ -92,15 +92,5 @@ func (t *Tx) UpsertKnownDir(dirPath string) error {
 }
 
 func (t *Tx) SupersedeUsageBySourceFilePathDeviceUUIDPrefix(source string, filePath string, deviceID string, uuidPrefix string) (int64, error) {
-	if source == "" || filePath == "" || deviceID == "" || uuidPrefix == "" {
-		return 0, nil
-	}
-	result, err := t.tx.Exec(
-		"UPDATE usage_records SET superseded = 1, updated_at = ? WHERE source = ? AND file_path = ? AND device_id = ? AND uuid LIKE ? AND COALESCE(superseded, 0) = 0",
-		formatLogTimestamp(time.Now().UTC()), source, filePath, deviceID, uuidPrefix+"%",
-	)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
+	return supersedeUsageBySourceFilePathDeviceUUIDPrefixExec(t.tx, source, filePath, deviceID, uuidPrefix)
 }

@@ -521,20 +521,59 @@ func (d *DB) SupersedeLegacyUsageBySourceFilePathsAndDevices(source string, file
 	return changed, nil
 }
 
-// SupersedeUsageBySourceFilePathDeviceUUIDPrefix hides active rows from a
-// superseded source that used different UUIDs for the same underlying usage.
-func (d *DB) SupersedeUsageBySourceFilePathDeviceUUIDPrefix(source string, filePath string, deviceID string, uuidPrefix string) (int64, error) {
+func uuidPrefixUpperBound(prefix string) (string, bool) {
+	if prefix == "" {
+		return "", false
+	}
+	b := []byte(prefix)
+	for i := len(b) - 1; i >= 0; i-- {
+		if b[i] < 0xFF {
+			b[i]++
+			return string(b[:i+1]), true
+		}
+	}
+	return "", false
+}
+
+func buildSupersedeUUIDPrefixSQL(updatedAt, source, filePath, deviceID, uuidPrefix string) (string, []interface{}) {
+	if upper, ok := uuidPrefixUpperBound(uuidPrefix); ok {
+		return `UPDATE usage_records
+			SET superseded = 1, updated_at = ?
+			WHERE device_id = ?
+				AND uuid IS NOT NULL AND uuid != ''
+				AND uuid >= ? AND uuid < ?
+				AND source = ?
+				AND file_path = ?
+				AND COALESCE(superseded, 0) = 0`,
+			[]interface{}{updatedAt, deviceID, uuidPrefix, upper, source, filePath}
+	}
+	return `UPDATE usage_records
+		SET superseded = 1, updated_at = ?
+		WHERE device_id = ?
+			AND uuid IS NOT NULL AND uuid != ''
+			AND uuid LIKE ?
+			AND source = ?
+			AND file_path = ?
+			AND COALESCE(superseded, 0) = 0`,
+		[]interface{}{updatedAt, deviceID, uuidPrefix + "%", source, filePath}
+}
+
+func supersedeUsageBySourceFilePathDeviceUUIDPrefixExec(e sqlExecer, source, filePath, deviceID, uuidPrefix string) (int64, error) {
 	if source == "" || filePath == "" || deviceID == "" || uuidPrefix == "" {
 		return 0, nil
 	}
-	result, err := d.conn.Exec(
-		"UPDATE usage_records SET superseded = 1, updated_at = ? WHERE source = ? AND file_path = ? AND device_id = ? AND uuid LIKE ? AND COALESCE(superseded, 0) = 0",
-		formatLogTimestamp(time.Now().UTC()), source, filePath, deviceID, uuidPrefix+"%",
-	)
+	query, args := buildSupersedeUUIDPrefixSQL(formatLogTimestamp(time.Now().UTC()), source, filePath, deviceID, uuidPrefix)
+	result, err := e.Exec(query, args...)
 	if err != nil {
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+// SupersedeUsageBySourceFilePathDeviceUUIDPrefix hides active rows from a
+// superseded source that used different UUIDs for the same underlying usage.
+func (d *DB) SupersedeUsageBySourceFilePathDeviceUUIDPrefix(source string, filePath string, deviceID string, uuidPrefix string) (int64, error) {
+	return supersedeUsageBySourceFilePathDeviceUUIDPrefixExec(d.conn, source, filePath, deviceID, uuidPrefix)
 }
 
 // DeduplicateExisting removes duplicate usage records, keeping the one with the lowest rowid.

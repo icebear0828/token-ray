@@ -895,6 +895,198 @@ func TestRunHotColdMigrationIfNeededRunsOnceAndReclaimsSpace(t *testing.T) {
 	}
 }
 
+func TestRunHotColdMigrationArchivesFreshlyBackfilledOldRowsWhileKeepingFreshTombstones(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "fresh_backfill_migrate.db")
+	database, err := db.New(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	now := time.Now().UTC()
+	oldTS := now.Add(-15 * 24 * time.Hour)
+	cutoff := now.Add(-48 * time.Hour)
+
+	// Freshly backfilled historical Antigravity row: old log_timestamp, brand-new updated_at (NOW).
+	if err := database.InsertUsageWithTime(model.TokenUsage{
+		Source: "Antigravity", Model: "gemini-3.8-flash", RawModel: "gemini-3.8-flash-n", ModelEnum: "MODEL_PLACEHOLDER_M319",
+		Project: "token", InputTokens: 2000, CachedTokens: 1000, OutputTokens: 300,
+		DurationMS: 1200, TimedOutputTokens: 300, UUID: "agy:backfill:2",
+	}, 0.50, oldTS, "agy-db://backfill", "mac"); err != nil {
+		t.Fatal(err)
+	}
+	// Freshly superseded legacy RPC row: old log_timestamp, brand-new updated_at (NOW), superseded = 1.
+	if err := database.InsertUsageWithTime(model.TokenUsage{
+		Source: "Antigravity", Model: "gemini-3.8-flash", Project: "token",
+		InputTokens: 2000, OutputTokens: 300, UUID: "agy:backfill:0",
+	}, 0.50, oldTS, "agy://backfill", "mac"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.SupersedeUsageBySourceFilePathDeviceUUIDPrefix("Antigravity", "agy://backfill", "mac", "agy:backfill:"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Regular periodic ArchiveColdUsage(cutoff) MUST still keep the freshly updated active row in hot table.
+	periodicRes, err := database.ArchiveColdUsage(cutoff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if periodicRes.ArchivedRows != 0 || periodicRes.PurgedSuperseded != 0 {
+		t.Fatalf("expected periodic ArchiveColdUsage to preserve recently-updated rows, got %+v", periodicRes)
+	}
+
+	// Initial RunHotColdMigrationIfNeeded(cutoff) MUST archive the freshly backfilled active row
+	// (updatedCutoff=zero) while preserving the fresh superseded tombstone for LAN propagation!
+	migRes, ran, err := database.RunHotColdMigrationIfNeeded(cutoff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ran || migRes.ArchivedRows != 1 || migRes.VariantBuckets != 1 || migRes.PurgedSuperseded != 0 {
+		t.Fatalf("expected migration to archive 1 freshly backfilled row (1 variant) and keep fresh tombstone, got ran=%v res=%+v", ran, migRes)
+	}
+
+	// Verify only the fresh tombstone remains in usage_records.
+	syncRecs, err := database.QuerySyncRecordsSince(time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(syncRecs) != 1 || !syncRecs[0].Superseded || syncRecs[0].UUID != "agy:backfill:0" {
+		t.Fatalf("expected only fresh superseded tombstone to remain in hot table, got %+v", syncRecs)
+	}
+	// Verify archived totals & variants are intact.
+	cost, in, _, _, out, err := database.QueryPeriodStatsAll("mac", "Antigravity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in != 2000 || out != 300 || math.Abs(cost-0.50) > 1e-9 {
+		t.Fatalf("expected archived totals preserved (2000/300/$0.50), got in=%d out=%d cost=%f", in, out, cost)
+	}
+	variants, err := database.QueryModelVariantsSince(time.Time{}, "mac", "Antigravity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(variants[db.ModelVariantKey{Source: "Antigravity", Model: "gemini-3.8-flash"}]) != 1 {
+		t.Fatalf("expected archived variant preserved, got %+v", variants)
+	}
+}
+
+func TestUpsertSyncRecordPreventsHotAfterColdResurrectionAndLegacyCodexDoubleCount(t *testing.T) {
+	t.Run("hot_after_cold_resurrection_blocked", func(t *testing.T) {
+		database, err := db.New(filepath.Join(t.TempDir(), "resurrect.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer database.Close()
+
+		t1 := time.Date(2026, 11, 10, 10, 15, 0, 0, time.UTC)
+		t2 := time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)
+
+		// Peer B already has Peer A's cold rollup with updated_at = T2.
+		if err := database.UpsertSyncRollup(model.SyncRollupRecord{
+			HourBucket: "2026-11-10 10", DeviceID: "peer-a", Source: "Claude Code", Model: "claude-opus-4-7", Project: "proj",
+			Events: 1, InputTokens: 1000, CachedTokens: 200, OutputTokens: 100, CostUSD: 1.50, UpdatedAt: t2,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Legacy Peer C relays Peer A's older raw hot row (updated_at = T1 <= T2) via /api/sync/pull.
+		if err := database.UpsertSyncRecord(model.SyncRecord{
+			TokenUsage: model.TokenUsage{
+				Source: "Claude Code", Model: "claude-opus-4-7", Project: "proj",
+				InputTokens: 1000, CachedTokens: 200, OutputTokens: 100, Timestamp: t1, UUID: "peer-a-old-1",
+			},
+			CostUSD:   1.50,
+			FilePath:  "/a.jsonl",
+			DeviceID:  "peer-a",
+			UpdatedAt: t1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Total MUST remain single-counted (1000/100/$1.50, NOT 2000/200/$3.00!).
+		cost, in, _, _, out, err := database.QueryPeriodStatsAll("peer-a", "Claude Code")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if in != 1000 || out != 100 || math.Abs(cost-1.50) > 1e-9 {
+			t.Fatalf("hot-after-cold sync resurrected duplicate row: in=%d out=%d cost=%f", in, out, cost)
+		}
+	})
+
+	t.Run("legacy_v114_codex_resume_subtracts_watermark_while_v115_epoch_does_not", func(t *testing.T) {
+		database, err := db.New(filepath.Join(t.TempDir(), "codex_sync_wm.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer database.Close()
+
+		day1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		day5 := day1.Add(96 * time.Hour)
+
+		// Peer B previously synced & archived peer-legacy's codex-session:s1 (1000/100/$1.00)
+		// AND peer-v115's codex-session:s2 (1000/100/$1.00).
+		for _, r := range []struct{ dev, uuid string }{
+			{"peer-legacy", "codex-session:s1"},
+			{"peer-v115", "codex-session:s2"},
+		} {
+			if err := database.RawExec(
+				`INSERT INTO usage_records (uuid, log_timestamp, updated_at, source, model, project, input_tokens, cached_tokens, cache_creation_tokens, output_tokens, cost_usd, file_path, device_id, superseded)
+				 VALUES (?, ?, ?, 'Codex', 'gpt-5.5', 'proj', 1000, 200, 0, 100, 1.00, '/s.jsonl', ?, 0)`,
+				r.uuid, day1.Format("2006-01-02T15:04:05.000000000Z"), day1.Format("2006-01-02T15:04:05.000000000Z"), r.dev,
+			); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := database.ArchiveColdUsage(day1.Add(48 * time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Legacy v1.14 peer resumes codex-session:s1 and sends bare cumulative 1600/350/180/$1.75.
+		if err := database.UpsertSyncRecord(model.SyncRecord{
+			TokenUsage: model.TokenUsage{
+				Source: "Codex", Model: "gpt-5.5", Project: "proj",
+				InputTokens: 1600, CachedTokens: 350, OutputTokens: 180,
+				Timestamp: day5, UUID: "codex-session:s1",
+			},
+			CostUSD:   1.75,
+			FilePath:  "/s.jsonl",
+			DeviceID:  "peer-legacy",
+			UpdatedAt: day5,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cost, in, _, _, out, err := database.QueryPeriodStatsAll("peer-legacy", "Codex")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if in != 1600 || out != 180 || math.Abs(cost-1.75) > 1e-9 {
+			t.Fatalf("legacy codex sync resume double-counted: got in=%d out=%d cost=%f, want 1600/180/$1.75", in, out, cost)
+		}
+
+		// 2. Modern v1.15 peer already subtracted watermark and sends #epoch:1 delta 600/150/80/$0.75.
+		if err := database.UpsertSyncRecord(model.SyncRecord{
+			TokenUsage: model.TokenUsage{
+				Source: "Codex", Model: "gpt-5.5", Project: "proj",
+				InputTokens: 600, CachedTokens: 150, OutputTokens: 80,
+				Timestamp: day5, UUID: "codex-session:s2#epoch:1",
+			},
+			CostUSD:   0.75,
+			FilePath:  "/s.jsonl",
+			DeviceID:  "peer-v115",
+			UpdatedAt: day5,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cost2, in2, _, _, out2, err := database.QueryPeriodStatsAll("peer-v115", "Codex")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if in2 != 1600 || out2 != 180 || math.Abs(cost2-1.75) > 1e-9 {
+			t.Fatalf("v1.15 #epoch:1 codex sync delta under-counted: got in=%d out=%d cost=%f, want 1600/180/$1.75", in2, out2, cost2)
+		}
+	})
+}
+
 func assertModelStatsEqual(t *testing.T, label string, before, after []db.ModelStat) {
 	t.Helper()
 	if len(before) != len(after) {
