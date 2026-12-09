@@ -3,6 +3,7 @@ package agyscanner
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1085,5 +1086,145 @@ func TestConvDBVariantPipelineHotColdMigrationAndDashboardStats(t *testing.T) {
 	}
 	if len(remoteStats.Sources) != 1 || remoteStats.Sources[0].TotalInput != 700 || remoteStats.Sources[0].TotalEvents != 1 {
 		t.Fatalf("remote peer must stay untouched (700 in, 1 event), got %+v", remoteStats.Sources)
+	}
+}
+
+func TestScanConvDBFastPathSkipsReadDirAndColdDBs(t *testing.T) {
+	convDir := t.TempDir()
+	now := time.Now().UTC()
+	oldTime := now.Add(-48 * time.Hour)
+
+	for i := 0; i < 6; i++ {
+		p := filepath.Join(convDir, fmt.Sprintf("cold-%d.db", i))
+		createConvDBFixture(t, p, []convDBFixtureRow{
+			{idx: 0, spec: pbGenMetaSpec{stepIndices: []int{1}, inputTokens: 100, outputTokens: 10, displayName: "Gemini 4 Neon (XHigh)", responseModel: "gemini-4-neon"}, stepTS: oldTime},
+		}, "")
+		if err := os.Chtimes(p, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	hotPath := filepath.Join(convDir, "hot-1.db")
+	createConvDBFixture(t, hotPath, []convDBFixtureRow{
+		{idx: 0, spec: pbGenMetaSpec{stepIndices: []int{1}, inputTokens: 500, outputTokens: 50, displayName: "Gemini 4 Neon (XHigh)", responseModel: "gemini-4-neon"}, stepTS: now},
+	}, "")
+	// Keep hot-1.db open in WAL mode with an active -wal file like real Antigravity
+	// sessions so subsequent appends update hot-1.db-wal without modifying convDir mtime.
+	hotWriter, err := sql.Open("sqlite3", hotPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hotWriter.Close()
+	if _, err := hotWriter.Exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;`); err != nil {
+		t.Fatal(err)
+	}
+	seedBlob := pbBuildGenMetadata(pbGenMetaSpec{
+		stepIndices:   []int{2},
+		inputTokens:   600,
+		outputTokens:  60,
+		displayName:   "Gemini 4 Neon (XHigh)",
+		responseModel: "gemini-4-neon",
+	})
+	if _, err := hotWriter.Exec(`INSERT INTO gen_metadata (idx, data) VALUES (1, ?)`, seedBlob); err != nil {
+		t.Fatal(err)
+	}
+
+	database, calc := newInMemoryDBAndCalc(t)
+	sink := source.NewDBSink(database, calc, "local", nil)
+
+	var readDirCalls atomic.Int32
+	var openCalls atomic.Int32
+	s := &Scanner{
+		sink:             sink,
+		ConversationsDir: convDir,
+		HotWindow:        24 * time.Hour,
+		ConvFullInterval: time.Hour,
+		convReadDirHook:  func() { readDirCalls.Add(1) },
+		convDBOpenHook:   func(string) { openCalls.Add(1) },
+	}
+
+	// Tick 1: full ReadDir indexes all 7 DBs (6 cold + 2 rows in hot-1).
+	n1, err := s.Scan()
+	if err != nil {
+		t.Fatalf("tick 1: %v", err)
+	}
+	if n1 != 8 {
+		t.Fatalf("tick 1: want 8 records, got %d", n1)
+	}
+	if got := readDirCalls.Load(); got != 1 {
+		t.Fatalf("tick 1: want 1 ReadDir, got %d", got)
+	}
+
+	// Tick 2: idle fast path must NOT call ReadDir or open any DB.
+	openCalls.Store(0)
+	n2, err := s.Scan()
+	if err != nil {
+		t.Fatalf("tick 2: %v", err)
+	}
+	if n2 != 0 {
+		t.Fatalf("tick 2: want 0 records, got %d", n2)
+	}
+	if got := readDirCalls.Load(); got != 1 {
+		t.Fatalf("tick 2: idle fast path must skip ReadDir, got %d calls", got)
+	}
+	if got := openCalls.Load(); got != 0 {
+		t.Fatalf("tick 2: idle fast path must open 0 DBs, got %d", got)
+	}
+
+	// Append a new row to the open WAL hot DB (no new files created in convDir).
+	blob := pbBuildGenMetadata(pbGenMetaSpec{
+		stepIndices:   []int{3},
+		inputTokens:   800,
+		outputTokens:  80,
+		displayName:   "Gemini 4 Neon (XHigh)",
+		responseModel: "gemini-4-neon",
+	})
+	if _, err := hotWriter.Exec(`INSERT INTO gen_metadata (idx, data) VALUES (2, ?)`, blob); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tick 3: fast path picks up hot DB append without ReadDir.
+	n3, err := s.Scan()
+	if err != nil {
+		t.Fatalf("tick 3: %v", err)
+	}
+	if n3 != 1 {
+		t.Fatalf("tick 3: want 1 new record from hot DB, got %d", n3)
+	}
+	if got := readDirCalls.Load(); got != 1 {
+		t.Fatalf("tick 3: want still 1 ReadDir, got %d", got)
+	}
+}
+
+func TestScanConvDBDirMtimeDetectsNewDB(t *testing.T) {
+	convDir := t.TempDir()
+	now := time.Now().UTC()
+
+	database, calc := newInMemoryDBAndCalc(t)
+	sink := source.NewDBSink(database, calc, "local", nil)
+
+	s := &Scanner{
+		sink:             sink,
+		ConversationsDir: convDir,
+		HotWindow:        24 * time.Hour,
+		ConvFullInterval: time.Hour,
+	}
+
+	if n, err := s.Scan(); err != nil || n != 0 {
+		t.Fatalf("initial empty scan: n=%d err=%v", n, err)
+	}
+
+	// Create a brand new conversation DB; convDir mtime advances and triggers discovery.
+	newPath := filepath.Join(convDir, "new-conv.db")
+	createConvDBFixture(t, newPath, []convDBFixtureRow{
+		{idx: 0, spec: pbGenMetaSpec{stepIndices: []int{1}, inputTokens: 1200, outputTokens: 120, displayName: "Gemini 4 Neon (XHigh)", responseModel: "gemini-4-neon"}, stepTS: now},
+	}, "")
+
+	n, err := s.Scan()
+	if err != nil {
+		t.Fatalf("scan after create: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("want 1 record from newly created DB, got %d", n)
 	}
 }

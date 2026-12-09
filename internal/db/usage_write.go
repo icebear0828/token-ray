@@ -595,5 +595,8 @@ func (d *DB) DeduplicateExisting() (int64, error) {
 // RawExec executes a raw SQL statement. Exposed for testing only.
 func (d *DB) RawExec(query string, args ...interface{}) error {
 	_, err := d.conn.Exec(query, args...)
+	if err == nil {
+		d.invalidateOffsetCache()
+	}
 	return err
 }

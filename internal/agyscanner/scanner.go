@@ -20,8 +20,10 @@ import (
 )
 
 const (
-	transcriptOffsetPrefix = "agy:transcript:"
-	defaultModelName       = "gemini-3.8-flash"
+	transcriptOffsetPrefix  = "agy:transcript:"
+	defaultModelName        = "gemini-3.8-flash"
+	defaultHotWindow        = 24 * time.Hour
+	defaultConvFullInterval = 5 * time.Minute
 )
 
 type trajectoryCacheKey struct {
@@ -43,13 +45,25 @@ type Scanner struct {
 	HistPath         string
 	BrainDir         string
 	SettingsPath     string
+	HotWindow        time.Duration
+	ConvFullInterval time.Duration
 
-	mu             sync.Mutex
-	lastFull       time.Time
-	fullInterval   time.Duration
-	convDBCache    map[string]convDBCacheEntry
-	convDBOpenHook func(path string) // optional hook for tests
-	trajectories   map[trajectoryCacheKey]trajectoryCacheEntry
+	mu              sync.Mutex
+	lastFull        time.Time
+	fullInterval    time.Duration
+	convDBCache     map[string]convDBCacheEntry
+	convDBOpenHook  func(path string) // optional hook for tests
+	convReadDirHook func()            // optional hook for tests
+	convHot         map[string]struct{}
+	convAllIDs      map[string]struct{}
+	convDirMtime    time.Time
+	convDirLoaded   bool
+	lastConvFull    time.Time
+	hotTranscripts  map[string]struct{}
+	offsetsCache    map[string]int64
+	offsetsVer      uint64
+	hasOffsetsVer   bool
+	trajectories    map[trajectoryCacheKey]trajectoryCacheEntry
 
 	metaMu        sync.Mutex
 	workspaces    map[string]string
@@ -86,7 +100,11 @@ func New(sink source.Sink) *Scanner {
 func (s *Scanner) SetSink(sink source.Sink) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.sink = sink
+	if s.sink != sink {
+		s.sink = sink
+		s.hasOffsetsVer = false
+		s.offsetsCache = nil
+	}
 }
 
 func (s *Scanner) Scan() (int, error) {
@@ -104,6 +122,7 @@ func (s *Scanner) Scan() (int, error) {
 	if n, err := s.scanTranscriptsWithOffsets(offsets, hasOffsets, convDBIDs, false); err == nil {
 		total += n
 	}
+	s.syncOffsetVersion()
 
 	return total, nil
 }
@@ -465,25 +484,28 @@ func (s *Scanner) scanTranscriptsWithOffsets(offsets map[string]int64, hasOffset
 		return 0, nil
 	}
 
-	workspaces := s.loadWorkspaces()
-	defaultModel := s.loadDefaultModel()
-
 	full := forceFull || s.shouldFullScan()
 	if !hasOffsets {
 		full = true
 	}
 	if full {
-		return s.walkTranscripts(workspaces, defaultModel, offsets, skipCascadeIDs)
+		return s.walkTranscripts(offsets, skipCascadeIDs)
 	}
-	return s.scanKnownTranscripts(workspaces, defaultModel, offsets, skipCascadeIDs)
+	return s.scanKnownTranscripts(offsets, skipCascadeIDs)
 }
 
-func (s *Scanner) walkTranscripts(workspaces map[string]string, defaultModel string, offsets map[string]int64, skipCascadeIDs map[string]struct{}) (int, error) {
+func (s *Scanner) walkTranscripts(offsets map[string]int64, skipCascadeIDs map[string]struct{}) (int, error) {
 	entries, err := os.ReadDir(s.BrainDir)
 	if err != nil {
 		return 0, err
 	}
 
+	now := time.Now()
+	hotWindow := s.effectiveHotWindow()
+	nextHot := make(map[string]struct{})
+	var workspaces map[string]string
+	var defaultModel string
+	metaLoaded := false
 	total := 0
 	for _, e := range entries {
 		if !e.IsDir() {
@@ -498,17 +520,76 @@ func (s *Scanner) walkTranscripts(workspaces map[string]string, defaultModel str
 		if err != nil || info.Size() == 0 {
 			continue
 		}
+		if now.Sub(info.ModTime()) <= hotWindow {
+			nextHot[cascadeID] = struct{}{}
+		}
+		offsetKey := transcriptOffsetPrefix + cascadeID
+		lastOffset, err := s.offsetFor(offsets, offsetKey)
+		if err != nil || info.Size() <= lastOffset {
+			continue
+		}
+		if !metaLoaded {
+			workspaces = s.loadWorkspaces()
+			defaultModel = s.loadDefaultModel()
+			metaLoaded = true
+		}
 		n, err := s.scanTranscriptPath(path, cascadeID, info.Size(), workspaces, defaultModel, offsets)
 		if err != nil {
 			continue
 		}
 		total += n
 	}
+	s.hotTranscripts = nextHot
 	return total, nil
 }
 
-func (s *Scanner) scanKnownTranscripts(workspaces map[string]string, defaultModel string, offsets map[string]int64, skipCascadeIDs map[string]struct{}) (int, error) {
+func (s *Scanner) scanKnownTranscripts(offsets map[string]int64, skipCascadeIDs map[string]struct{}) (int, error) {
+	now := time.Now()
+	hotWindow := s.effectiveHotWindow()
+	var workspaces map[string]string
+	var defaultModel string
+	metaLoaded := false
 	total := 0
+
+	if s.hotTranscripts != nil {
+		for cascadeID := range s.hotTranscripts {
+			if _, skip := skipCascadeIDs[cascadeID]; skip {
+				delete(s.hotTranscripts, cascadeID)
+				continue
+			}
+			path := transcriptPath(s.BrainDir, cascadeID)
+			info, err := os.Stat(path)
+			if err != nil || info.Size() == 0 {
+				if os.IsNotExist(err) {
+					delete(s.hotTranscripts, cascadeID)
+				}
+				continue
+			}
+			offsetKey := transcriptOffsetPrefix + cascadeID
+			lastOffset, err := s.offsetFor(offsets, offsetKey)
+			if err != nil {
+				continue
+			}
+			if info.Size() <= lastOffset {
+				if now.Sub(info.ModTime()) > hotWindow {
+					delete(s.hotTranscripts, cascadeID)
+				}
+				continue
+			}
+			if !metaLoaded {
+				workspaces = s.loadWorkspaces()
+				defaultModel = s.loadDefaultModel()
+				metaLoaded = true
+			}
+			n, err := s.scanTranscriptPath(path, cascadeID, info.Size(), workspaces, defaultModel, offsets)
+			if err != nil {
+				continue
+			}
+			total += n
+		}
+		return total, nil
+	}
+
 	for key := range offsets {
 		if !strings.HasPrefix(key, transcriptOffsetPrefix) {
 			continue
@@ -521,6 +602,15 @@ func (s *Scanner) scanKnownTranscripts(workspaces map[string]string, defaultMode
 		info, err := os.Stat(path)
 		if err != nil || info.Size() == 0 {
 			continue
+		}
+		lastOffset, err := s.offsetFor(offsets, key)
+		if err != nil || info.Size() <= lastOffset {
+			continue
+		}
+		if !metaLoaded {
+			workspaces = s.loadWorkspaces()
+			defaultModel = s.loadDefaultModel()
+			metaLoaded = true
 		}
 		n, err := s.scanTranscriptPath(path, cascadeID, info.Size(), workspaces, defaultModel, offsets)
 		if err != nil {
@@ -570,6 +660,20 @@ func (s *Scanner) effectiveFullInterval() time.Duration {
 	return s.fullInterval
 }
 
+func (s *Scanner) effectiveHotWindow() time.Duration {
+	if s.HotWindow <= 0 {
+		return defaultHotWindow
+	}
+	return s.HotWindow
+}
+
+func (s *Scanner) effectiveConvFullInterval() time.Duration {
+	if s.ConvFullInterval <= 0 {
+		return defaultConvFullInterval
+	}
+	return s.ConvFullInterval
+}
+
 func (s *Scanner) shouldFullScan() bool {
 	interval := s.effectiveFullInterval()
 	if s.lastFull.IsZero() || time.Since(s.lastFull) >= interval {
@@ -580,6 +684,25 @@ func (s *Scanner) shouldFullScan() bool {
 }
 
 func (s *Scanner) allOffsets() (map[string]int64, bool) {
+	if ver, ok := s.sink.(source.OffsetVersioner); ok {
+		cur := ver.OffsetVersion()
+		if s.hasOffsetsVer && s.offsetsCache != nil && cur == s.offsetsVer {
+			return s.offsetsCache, true
+		}
+		index, ok := s.sink.(source.OffsetIndex)
+		if !ok {
+			return nil, false
+		}
+		offsets, err := index.AllOffsets()
+		if err != nil {
+			return nil, false
+		}
+		s.offsetsCache = offsets
+		s.offsetsVer = cur
+		s.hasOffsetsVer = true
+		return offsets, true
+	}
+
 	index, ok := s.sink.(source.OffsetIndex)
 	if !ok {
 		return nil, false
@@ -589,6 +712,13 @@ func (s *Scanner) allOffsets() (map[string]int64, bool) {
 		return nil, false
 	}
 	return offsets, true
+}
+
+func (s *Scanner) syncOffsetVersion() {
+	if ver, ok := s.sink.(source.OffsetVersioner); ok && s.offsetsCache != nil {
+		s.offsetsVer = ver.OffsetVersion()
+		s.hasOffsetsVer = true
+	}
 }
 
 func (s *Scanner) offsetFor(offsets map[string]int64, key string) (int64, error) {

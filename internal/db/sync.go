@@ -14,6 +14,30 @@ import (
 // covers the row's bucket, and subtracts archived session_watermarks for bare
 // cumulative codex-session:* rows relayed from legacy v1.14 peers.
 func (d *DB) UpsertSyncRecord(r model.SyncRecord) error {
+	return upsertSyncRecordExec(d.conn, r)
+}
+
+// UpsertSyncRecordsBatch applies a page of LAN synchronization records inside a
+// single SQLite transaction so syncing up to 1,000 rows costs one commit.
+func (d *DB) UpsertSyncRecordsBatch(records []model.SyncRecord) error {
+	if len(records) == 0 {
+		return nil
+	}
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	for _, r := range records {
+		if err := upsertSyncRecordExec(tx, r); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func upsertSyncRecordExec(e sqlExecer, r model.SyncRecord) error {
 	deviceID := r.DeviceID
 	if deviceID == "" {
 		deviceID = r.TokenUsage.DeviceID
@@ -26,12 +50,12 @@ func (d *DB) UpsertSyncRecord(r model.SyncRecord) error {
 	}
 	if r.Superseded {
 		if u.UUID != "" {
-			return d.insertUsageWithTimeUpdatedAt(u, r.CostUSD, u.Timestamp, r.FilePath, deviceID, updatedAt, true)
+			return insertUsageWithTimeUpdatedAtExec(e, u, r.CostUSD, u.Timestamp, r.FilePath, deviceID, updatedAt, true, false)
 		}
-		return d.supersedeOrInsertLegacySyncRecord(u, r.CostUSD, r.FilePath, deviceID, updatedAt)
+		return supersedeOrInsertLegacySyncRecordExec(e, u, r.CostUSD, r.FilePath, deviceID, updatedAt)
 	}
 	if !u.Timestamp.IsZero() {
-		covered, err := d.hasCoveringColdRollup(deviceID, u.Source, u.Model, u.Project, formatHourBucket(u.Timestamp), updatedAt)
+		covered, err := hasCoveringColdRollupExec(e, deviceID, u.Source, u.Model, u.Project, formatHourBucket(u.Timestamp), updatedAt)
 		if err != nil {
 			return err
 		}
@@ -44,12 +68,12 @@ func (d *DB) UpsertSyncRecord(r model.SyncRecord) error {
 	// archived session never double-counts. Modern v1.15 peers emit #epoch:N deltas
 	// that must be inserted as-is.
 	applyWatermark := isCumulativeSessionUUID(u.UUID) && !strings.Contains(u.UUID, sessionEpochMarker)
-	return insertUsageWithTimeUpdatedAtExec(d.conn, u, r.CostUSD, u.Timestamp, r.FilePath, deviceID, updatedAt, false, applyWatermark)
+	return insertUsageWithTimeUpdatedAtExec(e, u, r.CostUSD, u.Timestamp, r.FilePath, deviceID, updatedAt, false, applyWatermark)
 }
 
-func (d *DB) hasCoveringColdRollup(deviceID, source, modelName, project, hourBucket string, updatedAt time.Time) (bool, error) {
+func hasCoveringColdRollupExec(e sqlExecer, deviceID, source, modelName, project, hourBucket string, updatedAt time.Time) (bool, error) {
 	var exists int
-	err := d.conn.QueryRow(`
+	err := e.QueryRow(`
 		SELECT 1 FROM usage_hourly_rollups
 		WHERE hour_bucket = ?
 			AND device_id = ?
@@ -68,10 +92,10 @@ func (d *DB) hasCoveringColdRollup(deviceID, source, modelName, project, hourBuc
 	return exists == 1, nil
 }
 
-func (d *DB) supersedeOrInsertLegacySyncRecord(u model.TokenUsage, cost float64, filePath string, deviceID string, updatedAtTS time.Time) error {
+func supersedeOrInsertLegacySyncRecordExec(e sqlExecer, u model.TokenUsage, cost float64, filePath string, deviceID string, updatedAtTS time.Time) error {
 	logTimestamp := formatLogTimestamp(u.Timestamp)
 	updatedAt := formatLogTimestamp(updatedAtTS)
-	result, err := d.conn.Exec(`UPDATE usage_records SET superseded = 1, updated_at = ?
+	result, err := e.Exec(`UPDATE usage_records SET superseded = 1, updated_at = ?
 		WHERE log_timestamp = ? AND source = ? AND model = ? AND input_tokens = ? AND cached_tokens = ?
 			AND cache_creation_tokens = ? AND output_tokens = ? AND file_path = ?
 			AND device_id = ? AND (uuid IS NULL OR uuid = '')`,
@@ -85,7 +109,7 @@ func (d *DB) supersedeOrInsertLegacySyncRecord(u model.TokenUsage, cost float64,
 	} else if changed > 0 {
 		return nil
 	}
-	return d.insertUsageWithTimeUpdatedAt(u, cost, u.Timestamp, filePath, deviceID, updatedAtTS, true)
+	return insertUsageWithTimeUpdatedAtExec(e, u, cost, u.Timestamp, filePath, deviceID, updatedAtTS, true, false)
 }
 
 // QuerySyncRecordsSince returns raw hot records for P2P LAN DB synchronization.
@@ -313,6 +337,44 @@ func (d *DB) QuerySyncRollupsPage(since time.Time, afterID int64, variantSince t
 // hot usage_records for that exact bucket with updated_at <= r.UpdatedAt so the
 // peer never double-counts rows that moved from hot to cold.
 func (d *DB) UpsertSyncRollup(r model.SyncRollupRecord) error {
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if err := upsertSyncRollupExec(tx, r); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// UpsertSyncRollupsBatch applies a page of cold hourly rollups and variant
+// rollups inside a single SQLite transaction.
+func (d *DB) UpsertSyncRollupsBatch(rollups []model.SyncRollupRecord, variants []model.SyncVariantRollupRecord) error {
+	if len(rollups) == 0 && len(variants) == 0 {
+		return nil
+	}
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	for _, r := range rollups {
+		if err := upsertSyncRollupExec(tx, r); err != nil {
+			return err
+		}
+	}
+	for _, v := range variants {
+		if err := upsertSyncVariantRollupExec(tx, v); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func upsertSyncRollupExec(e sqlExecer, r model.SyncRollupRecord) error {
 	updatedAt := r.UpdatedAt
 	if updatedAt.IsZero() {
 		updatedAt = time.Now().UTC()
@@ -323,13 +385,7 @@ func (d *DB) UpsertSyncRollup(r model.SyncRollupRecord) error {
 		supersededValue = 1
 	}
 
-	tx, err := d.conn.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	res, err := tx.Exec(`
+	res, err := e.Exec(`
 		INSERT INTO usage_hourly_rollups (
 			hour_bucket, device_id, source, model, project,
 			events, input_tokens, cached_tokens, cache_creation_tokens, output_tokens,
@@ -360,7 +416,7 @@ func (d *DB) UpsertSyncRollup(r model.SyncRollupRecord) error {
 	}
 	affected, _ := res.RowsAffected()
 	if affected > 0 {
-		if _, err := tx.Exec(`
+		if _, err := e.Exec(`
 			DELETE FROM usage_records
 			WHERE COALESCE(device_id, 'local') = ?
 				AND source = ?
@@ -372,13 +428,16 @@ func (d *DB) UpsertSyncRollup(r model.SyncRollupRecord) error {
 			return err
 		}
 	}
-
-	return tx.Commit()
+	return nil
 }
 
 // UpsertSyncVariantRollup idempotently applies a cold model variant rollup
 // received via LAN sync (replacing the bucket when updated_at >= existing).
 func (d *DB) UpsertSyncVariantRollup(v model.SyncVariantRollupRecord) error {
+	return upsertSyncVariantRollupExec(d.conn, v)
+}
+
+func upsertSyncVariantRollupExec(e sqlExecer, v model.SyncVariantRollupRecord) error {
 	updatedAt := v.UpdatedAt
 	if updatedAt.IsZero() {
 		updatedAt = time.Now().UTC()
@@ -389,7 +448,7 @@ func (d *DB) UpsertSyncVariantRollup(v model.SyncVariantRollupRecord) error {
 		supersededValue = 1
 	}
 
-	_, err := d.conn.Exec(`
+	_, err := e.Exec(`
 		INSERT INTO usage_model_variants (
 			hour_bucket, device_id, source, model, raw_model, model_enum,
 			events, input_tokens, cached_tokens, cache_creation_tokens, output_tokens,

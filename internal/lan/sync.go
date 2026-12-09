@@ -16,6 +16,10 @@ import (
 	"ai-flight-dashboard/internal/model"
 )
 
+// syncHTTPClient is shared across LAN sync pulls so TCP connections are reused
+// instead of spawning a new http.Transport per peer poll.
+var syncHTTPClient = &http.Client{Timeout: 10 * time.Second}
+
 // StartAutoSync runs a background loop to pull DB records from active LAN peers via HTTP.
 func (l *LAN) StartAutoSync(database *db.DB, token string) {
 	l.StartAutoSyncContext(context.Background(), database, token)
@@ -85,7 +89,7 @@ func (l *LAN) syncWithPeerScope(id string, peer PeerInfo, database *db.DB, token
 	baseURL := "http://" + net.JoinHostPort(peer.IP, strconv.Itoa(peer.HTTPPort)) + "/api/sync/pull"
 	cursor := lastSync[cursorKey]
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := syncHTTPClient
 	for {
 		values := url.Values{}
 		values.Set("limit", "1000")
@@ -144,13 +148,11 @@ func (l *LAN) syncWithPeerScope(id string, peer PeerInfo, database *db.DB, token
 			page.HasMore = false
 		}
 
-		for _, r := range page.Records {
-			if err := database.UpsertSyncRecord(r); err != nil {
-				errMsg := fmt.Sprintf("DB insert error for device %s: %v", r.DeviceID, err)
-				log.Printf("LAN sync %s", errMsg)
-				l.updatePeerSyncResult(id, "error", errMsg, time.Time{})
-				return false
-			}
+		if err := database.UpsertSyncRecordsBatch(page.Records); err != nil {
+			errMsg := fmt.Sprintf("DB batch insert error for peer %s: %v", id, err)
+			log.Printf("LAN sync %s", errMsg)
+			l.updatePeerSyncResult(id, "error", errMsg, time.Time{})
+			return false
 		}
 		if !page.NextUpdatedAt.IsZero() {
 			cursor.updatedAt = page.NextUpdatedAt
@@ -176,7 +178,7 @@ func (l *LAN) syncRollupsWithPeerScope(id string, peer PeerInfo, database *db.DB
 	baseURL := "http://" + net.JoinHostPort(peer.IP, strconv.Itoa(peer.HTTPPort)) + "/api/sync/rollups"
 	cursor := lastSync[cursorKey]
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := syncHTTPClient
 	rollupsDone := false
 	variantsDone := false
 
@@ -252,27 +254,23 @@ func (l *LAN) syncRollupsWithPeerScope(id string, peer PeerInfo, database *db.DB
 			return false
 		}
 
+		rollups := make([]model.SyncRollupRecord, 0, len(page.Rollups))
 		for _, r := range page.Rollups {
-			if r.DeviceID == l.DeviceID {
-				continue
-			}
-			if err := database.UpsertSyncRollup(r); err != nil {
-				errMsg := fmt.Sprintf("DB rollup upsert error for device %s: %v", r.DeviceID, err)
-				log.Printf("LAN sync %s", errMsg)
-				l.updatePeerSyncResult(id, "error", errMsg, time.Time{})
-				return false
+			if r.DeviceID != l.DeviceID {
+				rollups = append(rollups, r)
 			}
 		}
+		variants := make([]model.SyncVariantRollupRecord, 0, len(page.Variants))
 		for _, v := range page.Variants {
-			if v.DeviceID == l.DeviceID {
-				continue
+			if v.DeviceID != l.DeviceID {
+				variants = append(variants, v)
 			}
-			if err := database.UpsertSyncVariantRollup(v); err != nil {
-				errMsg := fmt.Sprintf("DB variant rollup upsert error for device %s: %v", v.DeviceID, err)
-				log.Printf("LAN sync %s", errMsg)
-				l.updatePeerSyncResult(id, "error", errMsg, time.Time{})
-				return false
-			}
+		}
+		if err := database.UpsertSyncRollupsBatch(rollups, variants); err != nil {
+			errMsg := fmt.Sprintf("DB rollup batch upsert error for peer %s: %v", id, err)
+			log.Printf("LAN sync %s", errMsg)
+			l.updatePeerSyncResult(id, "error", errMsg, time.Time{})
+			return false
 		}
 
 		if !rollupsDone {

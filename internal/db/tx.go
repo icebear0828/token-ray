@@ -11,7 +11,8 @@ import (
 // so a batch of usage rows, offsets, and directory markers can be committed
 // with a single fsync.
 type Tx struct {
-	tx *sql.Tx
+	tx             *sql.Tx
+	pendingOffsets map[string]int64
 }
 
 // RunInTx runs fn inside a transaction and commits it when fn returns nil.
@@ -20,11 +21,22 @@ func (d *DB) RunInTx(fn func(*Tx) error) error {
 	if err != nil {
 		return err
 	}
-	if err := fn(&Tx{tx: tx}); err != nil {
-		tx.Rollback()
+	wrapped := &Tx{tx: tx}
+	if err := fn(wrapped); err != nil {
+		_ = tx.Rollback()
 		return err
 	}
-	return tx.Commit()
+	if len(wrapped.pendingOffsets) == 0 {
+		return tx.Commit()
+	}
+	d.beginOffsetWrite()
+	err = tx.Commit()
+	d.endOffsetWrite(err, func(offsets map[string]int64) {
+		for k, v := range wrapped.pendingOffsets {
+			offsets[k] = v
+		}
+	})
+	return err
 }
 
 func (t *Tx) InsertUsageWithTime(u model.TokenUsage, cost float64, logTS time.Time, filePath string, deviceID string) error {
@@ -43,8 +55,14 @@ func (t *Tx) GetOffset(filePath string) (int64, error) {
 func (t *Tx) SetOffset(filePath string, offset int64) error {
 	query := `INSERT INTO scan_offsets (file_path, byte_offset) VALUES (?, ?)
 	ON CONFLICT(file_path) DO UPDATE SET byte_offset = excluded.byte_offset`
-	_, err := t.tx.Exec(query, filePath, offset)
-	return err
+	if _, err := t.tx.Exec(query, filePath, offset); err != nil {
+		return err
+	}
+	if t.pendingOffsets == nil {
+		t.pendingOffsets = make(map[string]int64)
+	}
+	t.pendingOffsets[filePath] = offset
+	return nil
 }
 
 func (t *Tx) AllOffsets() (map[string]int64, error) {

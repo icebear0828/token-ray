@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"ai-flight-dashboard/internal/model"
+	"ai-flight-dashboard/internal/source"
 	"ai-flight-dashboard/internal/watcher"
 )
 
@@ -66,6 +67,9 @@ func (s *Scanner) scanSessions(threads map[string]threadInfo, full bool, offsets
 func (s *Scanner) walkSessions(threads map[string]threadInfo, offsets map[string]int64) (int, bool, error) {
 	count := 0
 	hasSessionTotals := false
+	now := time.Now()
+	hotWindow := s.effectiveHotWindow()
+	nextHot := make(map[string]struct{})
 	err := filepath.WalkDir(s.SessionsDir, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return nil
@@ -73,7 +77,7 @@ func (s *Scanner) walkSessions(threads map[string]threadInfo, offsets map[string
 		if entry.IsDir() || filepath.Ext(path) != ".jsonl" {
 			return nil
 		}
-		n, hasTotals, err := s.scanSessionFile(path, threads, offsets)
+		n, hasTotals, hot, err := s.scanSessionFile(path, threads, offsets, now, hotWindow)
 		if err != nil {
 			return err
 		}
@@ -81,26 +85,51 @@ func (s *Scanner) walkSessions(threads map[string]threadInfo, offsets map[string
 		if hasTotals {
 			hasSessionTotals = true
 		}
+		if hot {
+			nextHot[path] = struct{}{}
+		}
 		return nil
 	})
 	if err != nil {
 		return count, hasSessionTotals, err
 	}
+	s.hotSessions = nextHot
+	s.hasSessionTotals = hasSessionTotals
 	return count, hasSessionTotals, nil
 }
 
-// scanKnownSessions revisits the session files recorded in scan_offsets without
-// walking the sessions tree, so new usage in active sessions is still picked up
-// between full walks.
+// scanKnownSessions revisits active (hot) session files without walking the
+// sessions tree or stat'ing hundreds of cold historical sessions on every tick.
 func (s *Scanner) scanKnownSessions(threads map[string]threadInfo, offsets map[string]int64) (int, bool, error) {
 	count := 0
-	hasSessionTotals := false
+	hasSessionTotals := s.hasSessionTotals
+	now := time.Now()
+	hotWindow := s.effectiveHotWindow()
+
+	if s.hotSessions != nil {
+		for path := range s.hotSessions {
+			n, hasTotals, hot, err := s.scanSessionFile(path, threads, offsets, now, hotWindow)
+			if err != nil {
+				return count, hasSessionTotals, err
+			}
+			count += n
+			if hasTotals {
+				hasSessionTotals = true
+			}
+			if !hot {
+				delete(s.hotSessions, path)
+			}
+		}
+		s.hasSessionTotals = hasSessionTotals
+		return count, hasSessionTotals, nil
+	}
+
 	for key := range offsets {
 		if !strings.HasPrefix(key, sessionOffsetPrefix) {
 			continue
 		}
 		path := filepath.FromSlash(strings.TrimPrefix(key, sessionOffsetPrefix))
-		n, hasTotals, err := s.scanSessionFile(path, threads, offsets)
+		n, hasTotals, _, err := s.scanSessionFile(path, threads, offsets, now, hotWindow)
 		if err != nil {
 			return count, hasSessionTotals, err
 		}
@@ -109,26 +138,31 @@ func (s *Scanner) scanKnownSessions(threads map[string]threadInfo, offsets map[s
 			hasSessionTotals = true
 		}
 	}
+	s.hasSessionTotals = hasSessionTotals
 	return count, hasSessionTotals, nil
 }
 
-func (s *Scanner) scanSessionFile(path string, threads map[string]threadInfo, offsets map[string]int64) (int, bool, error) {
+func (s *Scanner) scanSessionFile(path string, threads map[string]threadInfo, offsets map[string]int64, now time.Time, hotWindow time.Duration) (int, bool, bool, error) {
+	if s.sessionStatHook != nil {
+		s.sessionStatHook(path)
+	}
 	info, err := os.Stat(path)
 	if err != nil {
-		return 0, false, nil
+		return 0, false, false, nil
 	}
+	hot := now.Sub(info.ModTime()) <= hotWindow
 	offsetKey := sessionOffsetPrefix + filepath.ToSlash(path)
 	offset, err := s.offsetFor(offsets, offsetKey)
 	if err != nil {
-		return 0, false, err
+		return 0, false, hot, err
 	}
 	if info.Size() == offset && offset > 0 {
-		return 0, true, nil
+		return 0, true, hot, nil
 	}
 
 	total, err := parseCodexSessionFile(path, info.ModTime())
 	if err != nil || !total.hasTokens {
-		return 0, false, err
+		return 0, false, hot, err
 	}
 	if thread, ok := threads[total.id]; ok {
 		if total.model == "" {
@@ -161,16 +195,23 @@ func (s *Scanner) scanSessionFile(path string, threads map[string]threadInfo, of
 		Timestamp:         total.ts,
 		UUID:              "codex-session:" + total.id,
 	}
-	if err := s.sink.Emit(usage, path); err != nil {
-		return 0, true, err
+	write := func(sink source.Sink) error {
+		if err := sink.Emit(usage, path); err != nil {
+			return err
+		}
+		return sink.SetOffset(offsetKey, info.Size())
 	}
-	if err := s.sink.SetOffset(offsetKey, info.Size()); err != nil {
-		return 0, true, err
+	if runner, ok := s.sink.(source.TxRunner); ok {
+		if err := runner.RunInTx(write); err != nil {
+			return 0, true, hot, err
+		}
+	} else if err := write(s.sink); err != nil {
+		return 0, true, hot, err
 	}
 	if offsets != nil {
 		offsets[offsetKey] = info.Size()
 	}
-	return 1, true, nil
+	return 1, true, hot, nil
 }
 
 func parseCodexSessionFile(path string, fallbackTime time.Time) (codexSessionTotal, error) {

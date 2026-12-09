@@ -10,6 +10,9 @@ func (s *Scanner) Backfill() (int, error) {
 	// Reset in-memory signature cache so Backfill always inspects files freshly
 	// while still respecting persisted agy:convdb:* offsets.
 	s.convDBCache = nil
+	s.convDirLoaded = false
+	s.hasOffsetsVer = false
+	s.offsetsCache = nil
 
 	offsets, hasOffsets := s.allOffsets()
 	total := 0

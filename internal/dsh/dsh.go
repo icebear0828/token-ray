@@ -15,7 +15,10 @@ import (
 	"ai-flight-dashboard/internal/source"
 )
 
-const sourceName = "DeepSeek Harness"
+const (
+	sourceName       = "DeepSeek Harness"
+	defaultHotWindow = 24 * time.Hour
+)
 
 var transcriptNamePattern = regexp.MustCompile(`^session(?:\.v(\d+))?\.jsonl(\.zstd)?$`)
 
@@ -23,8 +26,10 @@ var transcriptNamePattern = regexp.MustCompile(`^session(?:\.v(\d+))?\.jsonl(\.z
 type Source struct {
 	root         string
 	fullInterval time.Duration
+	hotWindow    time.Duration
 	mu           sync.Mutex
 	lastFull     time.Time
+	hotDirs      map[string]struct{}
 }
 
 func New(home string) *Source {
@@ -75,7 +80,14 @@ func (s *Source) ScanFile(ctx context.Context, path string, sink source.Sink) er
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.scanSessionDir(dir, sink)
+	hot, err := s.scanSessionDir(dir, sink, time.Now(), s.effectiveHotWindow())
+	if err == nil && hot {
+		if s.hotDirs == nil {
+			s.hotDirs = make(map[string]struct{})
+		}
+		s.hotDirs[dir] = struct{}{}
+	}
+	return err
 }
 
 func (s *Source) shouldFullScan() bool {
@@ -90,26 +102,58 @@ func (s *Source) shouldFullScan() bool {
 	return false
 }
 
+func (s *Source) effectiveHotWindow() time.Duration {
+	if s.hotWindow <= 0 {
+		return defaultHotWindow
+	}
+	return s.hotWindow
+}
+
 func (s *Source) scanAll(ctx context.Context, sink source.Sink) error {
 	dirs, err := sessionDirs(s.sessionsRoot())
 	if err != nil {
 		return err
 	}
+	now := time.Now()
+	hotWindow := s.effectiveHotWindow()
+	nextHot := make(map[string]struct{})
 	for _, dir := range dirs {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := s.scanSessionDir(dir, sink); err != nil {
+		hot, err := s.scanSessionDir(dir, sink, now, hotWindow)
+		if err != nil {
 			return err
 		}
+		if hot {
+			nextHot[dir] = struct{}{}
+		}
 	}
+	s.hotDirs = nextHot
 	return nil
 }
 
-// scanKnown uses the offsets persisted by previous scans so the default 2s
-// poll does not walk the whole sessions tree. A full walk still happens once
-// per fullInterval to discover new sessions.
+// scanKnown revisits only active (hot) session dirs between full walks so idle
+// ticks do not call KnownFiles() or ReadDir historical session directories.
 func (s *Source) scanKnown(ctx context.Context, sink source.Sink) error {
+	now := time.Now()
+	hotWindow := s.effectiveHotWindow()
+	if s.hotDirs != nil {
+		for dir := range s.hotDirs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			hot, err := s.scanSessionDir(dir, sink, now, hotWindow)
+			if err != nil {
+				return err
+			}
+			if !hot {
+				delete(s.hotDirs, dir)
+			}
+		}
+		return nil
+	}
+
 	store, ok := sink.(source.JSONLStore)
 	if !ok {
 		return s.scanAll(ctx, sink)
@@ -132,7 +176,7 @@ func (s *Source) scanKnown(ctx context.Context, sink source.Sink) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := s.scanSessionDir(dir, sink); err != nil {
+		if _, err := s.scanSessionDir(dir, sink, now, hotWindow); err != nil {
 			return err
 		}
 	}
@@ -151,45 +195,58 @@ func underRoot(root, path string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
-func (s *Source) scanSessionDir(dir string, sink source.Sink) error {
+func (s *Source) scanSessionDir(dir string, sink source.Sink, now time.Time, hotWindow time.Duration) (bool, error) {
 	best, ok := preferredTranscript(dir)
 	if !ok {
-		return nil
+		return false, nil
 	}
 	path := filepath.Join(dir, best.name)
 	info, err := os.Stat(path)
 	if err != nil {
-		return nil
+		return false, nil
 	}
+	hot := now.Sub(info.ModTime()) <= hotWindow
 	offset, err := sink.Offset(path)
 	if err != nil {
-		return err
+		return hot, err
 	}
 	if info.Size() == offset {
-		return nil
+		return hot, nil
 	}
 
 	usage, err := parseTranscriptFile(path, best.compressed, filepath.Base(dir))
 	if err != nil {
-		return err
+		return hot, err
 	}
 
 	var known map[string]model.TokenUsage
 	if index, ok := sink.(source.UsageIndex); ok {
 		known, err = index.KnownUsageByFile(path)
 		if err != nil {
-			return err
+			return hot, err
 		}
 	}
+
+	toEmit := make([]model.TokenUsage, 0, len(usage))
 	for _, u := range usage {
 		if existing, ok := known[u.UUID]; ok && sameUsage(existing, u) {
 			continue
 		}
-		if err := sink.Emit(u, path); err != nil {
-			return err
-		}
+		toEmit = append(toEmit, u)
 	}
-	return sink.SetOffset(path, info.Size())
+
+	write := func(target source.Sink) error {
+		for _, u := range toEmit {
+			if err := target.Emit(u, path); err != nil {
+				return err
+			}
+		}
+		return target.SetOffset(path, info.Size())
+	}
+	if runner, ok := sink.(source.TxRunner); ok {
+		return hot, runner.RunInTx(write)
+	}
+	return hot, write(sink)
 }
 
 func sameUsage(a, b model.TokenUsage) bool {

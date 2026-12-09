@@ -89,6 +89,7 @@ func (s *Scanner) ScanConvDBs() (int, error) {
 	defer s.mu.Unlock()
 	offsets, hasOffsets := s.allOffsets()
 	_, n, err := s.scanConvDBsWithOffsets(offsets, hasOffsets)
+	s.syncOffsetVersion()
 	return n, err
 }
 
@@ -96,9 +97,13 @@ func (s *Scanner) scanConvDBsWithOffsets(offsets map[string]int64, _ bool) (map[
 	if s.ConversationsDir == "" {
 		return nil, 0, nil
 	}
-	entries, err := os.ReadDir(s.ConversationsDir)
+
+	dirInfo, err := os.Stat(s.ConversationsDir)
 	if err != nil {
 		if os.IsNotExist(err) {
+			s.convDirLoaded = false
+			s.convHot = nil
+			s.convAllIDs = nil
 			return nil, 0, nil
 		}
 		return nil, 0, err
@@ -109,50 +114,130 @@ func (s *Scanner) scanConvDBsWithOffsets(offsets map[string]int64, _ bool) (map[
 		name      string
 		path      string
 		dbInfo    os.FileInfo
+		walSig    fileSignature
+		hasWAL    bool
 	}
 
-	walSigs := make(map[string]fileSignature)
+	now := time.Now()
+	hotWindow := s.effectiveHotWindow()
+	convFullInterval := s.effectiveConvFullInterval()
+
+	needFullReadDir := !s.convDirLoaded ||
+		!dirInfo.ModTime().Equal(s.convDirMtime) ||
+		s.lastConvFull.IsZero() ||
+		now.Sub(s.lastConvFull) >= convFullInterval
+
 	var candidates []dbCandidate
-	presentIDs := make(map[string]struct{})
-	presentPaths := make(map[string]struct{})
+	var presentIDs map[string]struct{}
 
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
+	if needFullReadDir {
+		if s.convReadDirHook != nil {
+			s.convReadDirHook()
 		}
-		name := e.Name()
-		if strings.HasSuffix(name, ".db-wal") {
-			if info, err := e.Info(); err == nil {
-				walSigs[name] = fileSignature{modTime: info.ModTime(), size: info.Size()}
-			}
-			continue
-		}
-		if !strings.HasSuffix(name, ".db") {
-			continue
-		}
-		cascadeID := strings.TrimSuffix(name, ".db")
-		if cascadeID == "" {
-			continue
-		}
-		info, err := e.Info()
+		entries, err := os.ReadDir(s.ConversationsDir)
 		if err != nil {
-			continue
+			if os.IsNotExist(err) {
+				return nil, 0, nil
+			}
+			return nil, 0, err
 		}
-		dbPath := filepath.Join(s.ConversationsDir, name)
-		presentIDs[cascadeID] = struct{}{}
-		presentPaths[dbPath] = struct{}{}
-		candidates = append(candidates, dbCandidate{
-			cascadeID: cascadeID,
-			name:      name,
-			path:      dbPath,
-			dbInfo:    info,
-		})
-	}
 
-	// Prune deleted DBs from the in-memory signature cache.
-	for path := range s.convDBCache {
-		if _, ok := presentPaths[path]; !ok {
-			delete(s.convDBCache, path)
+		walSigs := make(map[string]fileSignature)
+		presentIDs = make(map[string]struct{}, len(entries))
+		presentPaths := make(map[string]struct{}, len(entries))
+		nextHot := make(map[string]struct{})
+
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			if strings.HasSuffix(name, ".db-wal") {
+				if info, err := e.Info(); err == nil {
+					walSigs[name] = fileSignature{modTime: info.ModTime(), size: info.Size()}
+				}
+				continue
+			}
+			if !strings.HasSuffix(name, ".db") {
+				continue
+			}
+			cascadeID := strings.TrimSuffix(name, ".db")
+			if cascadeID == "" {
+				continue
+			}
+			info, err := e.Info()
+			if err != nil {
+				continue
+			}
+			dbPath := filepath.Join(s.ConversationsDir, name)
+			presentIDs[cascadeID] = struct{}{}
+			presentPaths[dbPath] = struct{}{}
+			candidates = append(candidates, dbCandidate{
+				cascadeID: cascadeID,
+				name:      name,
+				path:      dbPath,
+				dbInfo:    info,
+			})
+		}
+
+		for i := range candidates {
+			if ws, ok := walSigs[candidates[i].name+"-wal"]; ok {
+				candidates[i].walSig = ws
+				candidates[i].hasWAL = true
+			}
+			if candidates[i].hasWAL || now.Sub(candidates[i].dbInfo.ModTime()) <= hotWindow {
+				nextHot[candidates[i].cascadeID] = struct{}{}
+			}
+		}
+
+		// Prune deleted DBs from the in-memory signature cache.
+		for path := range s.convDBCache {
+			if _, ok := presentPaths[path]; !ok {
+				delete(s.convDBCache, path)
+			}
+		}
+
+		s.convDirMtime = dirInfo.ModTime()
+		s.convDirLoaded = true
+		s.lastConvFull = now
+		s.convAllIDs = presentIDs
+		s.convHot = nextHot
+	} else {
+		// Fast path: directory mtime unchanged and within ConvFullInterval.
+		// Skip os.ReadDir entirely and stat only the active hot set (zero open FDs).
+		if s.convHot == nil {
+			s.convHot = make(map[string]struct{})
+		}
+		if s.convAllIDs == nil {
+			s.convAllIDs = make(map[string]struct{})
+		}
+		presentIDs = s.convAllIDs
+
+		candidates = make([]dbCandidate, 0, len(s.convHot))
+		for cid := range s.convHot {
+			name := cid + ".db"
+			dbPath := filepath.Join(s.ConversationsDir, name)
+			info, statErr := os.Stat(dbPath)
+			if statErr != nil {
+				if os.IsNotExist(statErr) {
+					delete(s.convHot, cid)
+					delete(s.convAllIDs, cid)
+					delete(s.convDBCache, dbPath)
+				}
+				continue
+			}
+			s.convAllIDs[cid] = struct{}{}
+			cand := dbCandidate{
+				cascadeID: cid,
+				name:      name,
+				path:      dbPath,
+				dbInfo:    info,
+			}
+			if walInfo, walErr := os.Stat(dbPath + "-wal"); walErr == nil {
+				cand.hasWAL = true
+				cand.walSig = fileSignature{modTime: walInfo.ModTime(), size: walInfo.Size()}
+			}
+			candidates = append(candidates, cand)
 		}
 	}
 
@@ -169,10 +254,10 @@ func (s *Scanner) scanConvDBsWithOffsets(offsets map[string]int64, _ bool) (map[
 			dbModUnixNano: cand.dbInfo.ModTime().UnixNano(),
 			dbSize:        cand.dbInfo.Size(),
 		}
-		if ws, ok := walSigs[cand.name+"-wal"]; ok {
+		if cand.hasWAL {
 			sig.walExists = true
-			sig.walModUnixNano = ws.modTime.UnixNano()
-			sig.walSize = ws.size
+			sig.walModUnixNano = cand.walSig.modTime.UnixNano()
+			sig.walSize = cand.walSig.size
 		}
 
 		offsetKey := convDBOffsetPrefix + cand.cascadeID
@@ -182,6 +267,9 @@ func (s *Scanner) scanConvDBsWithOffsets(offsets map[string]int64, _ bool) (map[
 		}
 
 		if cached, ok := s.convDBCache[cand.path]; ok && cached.sig == sig && lastOffset >= cached.lastOffset {
+			if !needFullReadDir && !sig.walExists && now.Sub(cand.dbInfo.ModTime()) > hotWindow {
+				delete(s.convHot, cand.cascadeID)
+			}
 			continue
 		}
 
