@@ -142,7 +142,7 @@ func NewHandlerWithDeps(database *db.DB, calc *calculator.Calculator, wInst *wat
 	if err != nil {
 		panic(err)
 	}
-	mux.Handle("/", http.FileServer(http.FS(staticFS)))
+	mux.Handle("/", newStaticFileHandler(staticFS))
 
 	return gzipMiddleware(mux)
 }
