@@ -10,14 +10,32 @@ import (
 )
 
 func handleDevices(w http.ResponseWriter, r *http.Request, database *db.DB, token string, statsCache *dashboard.StatsCache) {
-	if r.Method == http.MethodGet {
-		devices, err := database.QueryDeviceSummaries()
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		payload, etag, err := statsCache.GetDeviceSummariesJSON(database.QueryDeviceSummaries)
 		if err != nil {
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			return
 		}
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", "no-cache")
+		if ifNoneMatchMatches(r.Header.Values("If-None-Match"), etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(devices)
+		if r.Method != http.MethodHead && acceptsGzip(r.Header.Get("Accept-Encoding")) {
+			if gz, gzErr := statsCache.GetDeviceSummariesGzip(payload, etag); gzErr == nil && len(gz) > 0 {
+				w.Header().Set("Content-Encoding", "gzip")
+				if etag != "" && !strings.HasPrefix(etag, "W/") {
+					w.Header().Set("ETag", "W/"+etag)
+				}
+				_, _ = w.Write(gz)
+				return
+			}
+		}
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(payload)
+		}
 		return
 	}
 

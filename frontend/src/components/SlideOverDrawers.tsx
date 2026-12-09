@@ -53,12 +53,12 @@ const DRAWER_META: Record<
   config: { Icon: Sliders, subtitleKey: "config.subtitle", titleKey: "config.title" },
 };
 
-export const SlideOverDrawers: React.FC<SlideOverDrawersProps> = ({
+export const SlideOverDrawers = React.memo(function SlideOverDrawers({
   activeDrawer,
   onClose,
   currency,
   onDataMutated,
-}) => {
+}: SlideOverDrawersProps) {
   const { t } = useTranslation();
 
   // Keep the panel mounted briefly after closing so the exit transition can play.
@@ -188,4 +188,4 @@ export const SlideOverDrawers: React.FC<SlideOverDrawersProps> = ({
       </aside>
     </div>
   );
-};
+});

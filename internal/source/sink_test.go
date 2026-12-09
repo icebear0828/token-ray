@@ -203,3 +203,27 @@ func TestDBSinkRunInTxSupersedeTriggersOnBatchCommit(t *testing.T) {
 		t.Fatalf("expected onBatchCommit [1], got %v", batchCounts)
 	}
 }
+
+func TestDBSinkPersistsModelVariantMetadata(t *testing.T) {
+	database, calc := testutil.NewTestDBAndCalc(t)
+
+	sink := source.NewDBSink(database, calc, "dev-1", nil)
+	u := sampleUsage("agy:conv:1")
+	u.Model = "gemini-3.8-flash"
+	u.RawModel = "gemini-3.8-flash-n"
+	u.ModelEnum = "MODEL_PLACEHOLDER_M319"
+
+	if err := sink.RunInTx(func(txSink source.Sink) error {
+		return txSink.Emit(u, "agy-db://conv")
+	}); err != nil {
+		t.Fatalf("RunInTx emit failed: %v", err)
+	}
+
+	variants, err := database.QueryModelVariantsSince(time.Time{}, "dev-1", "Antigravity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(variants) != 1 {
+		t.Fatalf("expected 1 variant group persisted through DBSink, got %+v", variants)
+	}
+}

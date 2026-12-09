@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"strings"
+	"sync"
 
 	sqlite3 "github.com/mattn/go-sqlite3"
 )
@@ -14,6 +15,13 @@ const readPoolSize = 4
 type DB struct {
 	conn     *sql.DB
 	readConn *sql.DB
+
+	offsetMu       sync.RWMutex
+	offsetLoaded   bool
+	offsets        map[string]int64
+	offsetGen      uint64
+	offsetWriters  int
+	offsetConflict bool
 }
 
 type sqliteConnector struct {

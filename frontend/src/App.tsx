@@ -17,7 +17,13 @@ import {
   Sliders,
   Sun,
 } from "lucide-react";
-import { fetchSources, fetchStats, isDesktopRuntime, togglePause } from "./api/client";
+import {
+  clearStatsClientCache,
+  fetchSources,
+  fetchStatsWithMeta,
+  isDesktopRuntime,
+  togglePause,
+} from "./api/client";
 import { ActivityHeatmap } from "./components/ActivityHeatmap";
 import { AttributionTables } from "./components/AttributionTables";
 import { DailyCostChart } from "./components/DailyCostChart";
@@ -28,11 +34,15 @@ import { TokenTaxonomyStrip } from "./components/TokenTaxonomyStrip";
 import { ErrorBoundary } from "./ErrorBoundary";
 import {
   CurrencyCode,
+  DailyCostPoint,
   DashboardData,
+  HeatmapPoint,
   PeriodStats,
   SourceDescriptor,
+  SourceStats,
   TIME_WINDOWS,
   TimeWindowLabel,
+  ToolSharePoint,
 } from "./types/telemetry";
 import {
   calcBaseInput,
@@ -75,6 +85,25 @@ const DEFAULT_SOURCES = [
   "DeepSeek Harness",
   "Pi Agent",
 ];
+
+const EMPTY_DAILY_COSTS: DailyCostPoint[] = [];
+const EMPTY_TOOL_SHARE: ToolSharePoint[] = [];
+const EMPTY_HEATMAP: HeatmapPoint[] = [];
+const EMPTY_SOURCES: SourceStats[] = [];
+
+const normalizeEtag = (tag: string | null): string =>
+  tag ? tag.trim().replace(/^W\//, "") : "";
+
+const buildPollEtagKey = (
+  cacheKey: string,
+  summaryEtag: string | null,
+  detailsEtag: string | null
+): string => {
+  const s = normalizeEtag(summaryEtag);
+  const d = normalizeEtag(detailsEtag);
+  if (!s || !d) return "";
+  return `${cacheKey}\u0000${s}\u0000${d}`;
+};
 
 // Client-side cache of fully hydrated dashboard snapshots. Switching back to a
 // recently viewed device/source/window paints instantly while the background
@@ -177,6 +206,7 @@ export function App() {
   const loadedScopeRef = useRef<string>("");
   const statsCacheRef = useRef<Map<string, DashboardData>>(new Map());
   const pollSignatureRef = useRef<string>("");
+  const pollEtagRef = useRef<string>("");
 
   const refreshSources = useCallback(() => {
     fetchSources()
@@ -239,7 +269,7 @@ export function App() {
         }
 
         const summaryPromise = settlePromise(
-          fetchStats(
+          fetchStatsWithMeta(
             {
               device: selectedDevice,
               source: selectedSource,
@@ -250,7 +280,7 @@ export function App() {
           )
         );
         const detailsPromise = settlePromise(
-          fetchStats(
+          fetchStatsWithMeta(
             {
               device: selectedDevice,
               source: selectedSource,
@@ -263,6 +293,8 @@ export function App() {
 
         if (isBackgroundPoll) {
           // Background polls skip both renders entirely when nothing changed.
+          // When both responses carry ETags, compare in O(1) without touching
+          // JSON.stringify or re-allocating normalized data.
           const [summaryOutcome, detailsOutcome] = await Promise.all([
             summaryPromise,
             detailsPromise,
@@ -271,19 +303,32 @@ export function App() {
           if (!summaryOutcome.ok) throw summaryOutcome.error;
           if (!detailsOutcome.ok) throw detailsOutcome.error;
 
-          const summaryRes = summaryOutcome.value;
-          const detailsRes = detailsOutcome.value;
+          const summaryMeta = summaryOutcome.value;
+          const detailsMeta = detailsOutcome.value;
           loadedScopeRef.current = scopeKey;
           setIsSummaryLoading(false);
           setIsChartRefreshing(false);
           setLoadError("");
-          const signature = telemetrySignature(summaryRes, detailsRes);
-          if (signature === pollSignatureRef.current) {
-            setIsHydratingDetails(false);
-            return;
+
+          const etagKey = buildPollEtagKey(cacheKey, summaryMeta.etag, detailsMeta.etag);
+          if (etagKey !== "") {
+            if (etagKey === pollEtagRef.current) {
+              setIsHydratingDetails(false);
+              return;
+            }
+            pollEtagRef.current = etagKey;
+            pollSignatureRef.current = "";
+          } else {
+            const signature = telemetrySignature(summaryMeta.data, detailsMeta.data);
+            if (signature === pollSignatureRef.current) {
+              setIsHydratingDetails(false);
+              return;
+            }
+            pollSignatureRef.current = signature;
+            pollEtagRef.current = "";
           }
-          pollSignatureRef.current = signature;
-          const hydrated = mergeHydrated(summaryRes, detailsRes);
+
+          const hydrated = mergeHydrated(summaryMeta.data, detailsMeta.data);
           rememberStats(statsCacheRef.current, cacheKey, hydrated);
           setData(hydrated);
           setIsHydratingDetails(false);
@@ -294,7 +339,8 @@ export function App() {
         if (seq !== requestSeqRef.current) return;
         if (!summaryOutcome.ok) throw summaryOutcome.error;
 
-        const summaryRes = summaryOutcome.value;
+        const summaryMeta = summaryOutcome.value;
+        const summaryRes = summaryMeta.data;
         loadedScopeRef.current = scopeKey;
         const preservePrevious = Boolean(cached);
         setData((prev) => {
@@ -324,11 +370,19 @@ export function App() {
         if (seq !== requestSeqRef.current) return;
         if (!detailsOutcome.ok) throw detailsOutcome.error;
 
-        const detailsRes = detailsOutcome.value;
+        const detailsMeta = detailsOutcome.value;
+        const detailsRes = detailsMeta.data;
         // A successful details response is authoritative even when it is
         // empty: the selected window/source may have no usage.
         const hydrated = mergeHydrated(summaryRes, detailsRes);
-        pollSignatureRef.current = telemetrySignature(summaryRes, detailsRes);
+        const etagKey = buildPollEtagKey(cacheKey, summaryMeta.etag, detailsMeta.etag);
+        if (etagKey !== "") {
+          pollEtagRef.current = etagKey;
+          pollSignatureRef.current = "";
+        } else {
+          pollEtagRef.current = "";
+          pollSignatureRef.current = telemetrySignature(summaryRes, detailsRes);
+        }
         rememberStats(statsCacheRef.current, cacheKey, hydrated);
         setData(hydrated);
         setIsHydratingDetails(false);
@@ -428,6 +482,20 @@ export function App() {
   const handleThemeToggle = () => {
     setTheme((prev) => (prev === "dark" ? "light" : "dark"));
   };
+
+  const handleDrawerClose = useCallback(() => {
+    setActiveDrawer(null);
+    refreshSources();
+  }, [refreshSources]);
+
+  const handleDrawerMutated = useCallback(() => {
+    clearStatsClientCache();
+    statsCacheRef.current.clear();
+    pollSignatureRef.current = "";
+    pollEtagRef.current = "";
+    void loadTelemetry(true, { force: true });
+    refreshSources();
+  }, [loadTelemetry, refreshSources]);
 
   // Active time window stats directly from backend periods array
   const currentPeriod: PeriodStats = useMemo(() => {
@@ -1118,7 +1186,7 @@ export function App() {
           <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
             <div className="lg:col-span-7">
               <DailyCostChart
-                data={data?.charts?.daily_costs ?? []}
+                data={data?.charts?.daily_costs ?? EMPTY_DAILY_COSTS}
                 granularity={data?.charts?.granularity ?? "daily"}
                 period={selectedWindow}
                 currency={currency}
@@ -1128,8 +1196,8 @@ export function App() {
             </div>
             <div className="lg:col-span-5">
               <SourceShareChart
-                toolShare={data?.charts?.tool_share ?? []}
-                sources={data?.sources ?? []}
+                toolShare={data?.charts?.tool_share ?? EMPTY_TOOL_SHARE}
+                sources={data?.sources ?? EMPTY_SOURCES}
                 activeSource={selectedSource}
                 onSelectSource={setSelectedSource}
                 currency={currency}
@@ -1143,8 +1211,10 @@ export function App() {
            =================================================================== */}
         <ErrorBoundary fallback={renderSectionError}>
           <ActivityHeatmap
-            data={data?.charts?.calendar_heatmap ?? []}
+            data={data?.charts?.calendar_heatmap ?? EMPTY_HEATMAP}
+            windowLabel={selectedWindow}
             currency={currency}
+            refreshing={isChartRefreshing}
           />
         </ErrorBoundary>
 
@@ -1153,7 +1223,7 @@ export function App() {
            =================================================================== */}
         <ErrorBoundary fallback={renderSectionError}>
           <AttributionTables
-            sources={data?.sources ?? []}
+            sources={data?.sources ?? EMPTY_SOURCES}
             projects={data?.projects}
             windowLabel={selectedWindow}
             isHydratingDetails={isHydratingDetails}
@@ -1168,17 +1238,9 @@ export function App() {
       <ErrorBoundary fallback={renderSectionError}>
         <SlideOverDrawers
           activeDrawer={activeDrawer}
-          onClose={() => {
-            setActiveDrawer(null);
-            refreshSources();
-          }}
+          onClose={handleDrawerClose}
           currency={currency}
-          onDataMutated={() => {
-            statsCacheRef.current.clear();
-            pollSignatureRef.current = "";
-            void loadTelemetry(true, { force: true });
-            refreshSources();
-          }}
+          onDataMutated={handleDrawerMutated}
         />
       </ErrorBoundary>
     </div>

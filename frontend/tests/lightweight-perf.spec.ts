@@ -232,3 +232,68 @@ test('GET /api/stats returning 304 Not Modified on matching If-None-Match preser
   await expect(page.getByText('刷新失败')).toHaveCount(0);
   expect(pageErrors).toEqual([]);
 });
+
+test('weak-to-strong ETag 304 short-circuits idle poll and updates immediately on ETag change', async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on('pageerror', (error) => pageErrors.push(error.message));
+
+  let version = 1;
+  let notModifiedCount = 0;
+
+  const makeSummary = (cost: number) => ({
+    ...emptyStatsPayload,
+    periods: periods.map((period) => ({
+      ...period,
+      cost,
+      input_tokens: 2000,
+      cached_tokens: 500,
+      output_tokens: 150,
+      cache_hit_rate: 25,
+    })),
+  });
+
+  await page.route('**/api/stats?*', async (route) => {
+    const url = new URL(route.request().url());
+    const detail = url.searchParams.get('detail') ?? 'summary';
+    const strongTag = `"stats-${detail}-v${version}"`;
+    const weakTag = `W/${strongTag}`;
+    const ifNoneMatch = (route.request().headers()['if-none-match'] ?? '').replace(/^W\//, '');
+
+    if (ifNoneMatch === strongTag) {
+      notModifiedCount += 1;
+      await route.fulfill({
+        status: 304,
+        headers: {
+          ETag: strongTag,
+          'Cache-Control': 'no-cache',
+        },
+      });
+      return;
+    }
+
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      headers: {
+        ETag: weakTag,
+        'Cache-Control': 'no-cache',
+      },
+      body: JSON.stringify(detail === 'details' ? emptyStatsPayload : makeSummary(version === 1 ? 4.56 : 9.99)),
+    });
+  });
+  await page.route('**/api/lan/scan', fulfillEmptyLANScan);
+  await page.route('**/api/lan/status', fulfillLANStatus);
+
+  await page.goto('/');
+  await expect(page.getByText('$4.56').first()).toBeVisible();
+
+  await expect.poll(() => notModifiedCount, { timeout: 10000 }).toBeGreaterThanOrEqual(2);
+  await expect(page.getByText('$4.56').first()).toBeVisible();
+
+  // Advance server ETag version; next poll must pick up the new value.
+  version = 2;
+  await expect(page.getByText('$9.99').first()).toBeVisible({ timeout: 10000 });
+  expect(pageErrors).toEqual([]);
+});

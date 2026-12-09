@@ -9,6 +9,7 @@ import {
   LANSelfResponse,
   LanPeer,
   ModelStats,
+  ModelVariant,
   PeriodStats,
   PluginIndexEntry,
   PluginManifest,
@@ -40,7 +41,25 @@ interface EtagCacheEntry {
   payload: unknown;
 }
 
+interface NormalizedStatsCacheEntry {
+  etag: string;
+  data: DashboardData;
+}
+
+interface RequestJsonResult<T> {
+  payload: T;
+  etag: string | null;
+  notModified: boolean;
+}
+
+export interface StatsFetchResult {
+  data: DashboardData;
+  etag: string | null;
+  notModified: boolean;
+}
+
 const etagCache = new Map<string, EtagCacheEntry>();
+const statsNormalizedCache = new Map<string, NormalizedStatsCacheEntry>();
 
 const rememberEtag = (url: string, etag: string, payload: unknown): void => {
   etagCache.delete(url);
@@ -52,7 +71,25 @@ const rememberEtag = (url: string, etag: string, payload: unknown): void => {
   }
 };
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+const rememberNormalizedStats = (url: string, etag: string, data: DashboardData): void => {
+  statsNormalizedCache.delete(url);
+  statsNormalizedCache.set(url, { etag, data });
+  while (statsNormalizedCache.size > ETAG_CACHE_LIMIT) {
+    const oldest = statsNormalizedCache.keys().next().value;
+    if (oldest === undefined) break;
+    statsNormalizedCache.delete(oldest);
+  }
+};
+
+export function clearStatsClientCache(): void {
+  etagCache.clear();
+  statsNormalizedCache.clear();
+}
+
+async function requestJsonWithMeta<T>(
+  url: string,
+  init?: RequestInit
+): Promise<RequestJsonResult<T>> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   const externalSignal = init?.signal;
@@ -84,7 +121,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     if (isGet && res.status === 304 && cached) {
       const nextEtag = res.headers.get("ETag") || cached.etag;
       rememberEtag(url, nextEtag, cached.payload);
-      return cached.payload as T;
+      return { payload: cached.payload as T, etag: nextEtag, notModified: true };
     }
     if (!res.ok) {
       const body = await res.text().catch(() => "");
@@ -92,26 +129,31 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     }
     const contentType = res.headers.get("content-type") ?? "";
     if (!contentType.includes("application/json")) {
-      return null as T;
+      return { payload: null as T, etag: res.headers.get("ETag"), notModified: false };
     }
     const text = await res.text();
     if (!text || text.trim() === "") {
-      return null as T;
+      return { payload: null as T, etag: res.headers.get("ETag"), notModified: false };
     }
     const payload = JSON.parse(text) as T;
+    const etag = res.headers.get("ETag");
     if (isGet && res.status === 200) {
-      const etag = res.headers.get("ETag");
       if (etag) {
         rememberEtag(url, etag, payload);
       } else {
         etagCache.delete(url);
       }
     }
-    return payload;
+    return { payload, etag, notModified: false };
   } finally {
     clearTimeout(timer);
     externalSignal?.removeEventListener("abort", abortFromExternal);
   }
+}
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const { payload } = await requestJsonWithMeta<T>(url, init);
+  return payload;
 }
 
 const normalizePeriod = (raw: unknown): PeriodStats => {
@@ -130,8 +172,31 @@ const normalizePeriod = (raw: unknown): PeriodStats => {
   };
 };
 
+const normalizeVariant = (raw: unknown): ModelVariant => {
+  const v = record(raw);
+  const rawModel = typeof v.raw_model === "string" ? v.raw_model.trim() : "";
+  const modelEnum =
+    typeof v.model_enum === "string" && v.model_enum.trim() !== ""
+      ? v.model_enum.trim()
+      : undefined;
+  const lastSeen = typeof v.last_seen === "string" ? v.last_seen.trim() : "";
+  return {
+    raw_model: rawModel,
+    ...(modelEnum ? { model_enum: modelEnum } : {}),
+    events: num(v.events),
+    input_tokens: num(v.input_tokens),
+    cached_tokens: num(v.cached_tokens),
+    cache_creation_tokens: num(v.cache_creation_tokens),
+    output_tokens: num(v.output_tokens),
+    cost_usd: num(v.cost_usd),
+    last_seen: lastSeen,
+  };
+};
+
 const normalizeModel = (raw: unknown): ModelStats => {
   const m = record(raw);
+  const rawVariants = Array.isArray(m.variants) ? m.variants : [];
+  const variants = rawVariants.length > 0 ? rawVariants.map(normalizeVariant) : undefined;
   return {
     model: str(m.model, "unknown"),
     events: num(m.events),
@@ -148,6 +213,7 @@ const normalizeModel = (raw: unknown): ModelStats => {
     cached_price_per_m: num(m.cached_price_per_m),
     cache_creation_price_per_m: num(m.cache_creation_price_per_m),
     output_price_per_m: num(m.output_price_per_m),
+    ...(variants ? { variants } : {}),
   };
 };
 
@@ -239,6 +305,45 @@ export const normalizeDashboardData = (raw: unknown): DashboardData => {
   };
 };
 
+export async function fetchStatsWithMeta(
+  params: {
+    device: string;
+    source: string;
+    period: string;
+    detail: "summary" | "details";
+  },
+  options?: { signal?: AbortSignal }
+): Promise<StatsFetchResult> {
+  const qs = new URLSearchParams({
+    device: params.device || "all",
+    source: params.source || "",
+    period: params.period,
+    detail: params.detail,
+  });
+  const url = `/api/stats?${qs.toString()}`;
+  const res = await requestJsonWithMeta<unknown>(url, {
+    signal: options?.signal,
+  });
+  if (res.notModified) {
+    const cachedNormalized = statsNormalizedCache.get(url);
+    if (cachedNormalized) {
+      const nextEtag = res.etag ?? cachedNormalized.etag;
+      rememberNormalizedStats(url, nextEtag, cachedNormalized.data);
+      return { data: cachedNormalized.data, etag: nextEtag, notModified: true };
+    }
+  }
+  if (res.payload === null) {
+    throw new Error("Dashboard returned an empty or non-JSON response");
+  }
+  const data = normalizeDashboardData(res.payload);
+  if (res.etag) {
+    rememberNormalizedStats(url, res.etag, data);
+  } else {
+    statsNormalizedCache.delete(url);
+  }
+  return { data, etag: res.etag, notModified: res.notModified };
+}
+
 export async function fetchStats(
   params: {
     device: string;
@@ -248,19 +353,8 @@ export async function fetchStats(
   },
   options?: { signal?: AbortSignal }
 ): Promise<DashboardData> {
-  const qs = new URLSearchParams({
-    device: params.device || "all",
-    source: params.source || "",
-    period: params.period,
-    detail: params.detail,
-  });
-  const raw = await requestJson<unknown>(`/api/stats?${qs.toString()}`, {
-    signal: options?.signal,
-  });
-  if (raw === null) {
-    throw new Error("Dashboard returned an empty or non-JSON response");
-  }
-  return normalizeDashboardData(raw);
+  const res = await fetchStatsWithMeta(params, options);
+  return res.data;
 }
 
 export async function togglePause(): Promise<{ is_paused: boolean }> {

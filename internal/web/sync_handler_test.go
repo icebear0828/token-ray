@@ -176,3 +176,107 @@ func TestSyncPullRejectsPublicRemoteWithoutToken(t *testing.T) {
 		t.Fatalf("expected public sync pull without token to be rejected, got %d", rec.Code)
 	}
 }
+
+func TestSyncRollupsEndpointPaginatesAndSyncPullServesOnlyHot(t *testing.T) {
+	database, calc := testutil.NewTestDBAndCalc(t)
+	defer database.Close()
+
+	oldTS := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	hotTS := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+
+	for _, r := range []struct {
+		uuid, src, mdl, rawMdl, enum, dev string
+		ts                                time.Time
+		in                                int
+		cost                              float64
+	}{
+		{"agy:old:1", "Antigravity", "gemini-3.8-flash", "gemini-3.8-flash-n", "MODEL_PLACEHOLDER_M319", "remote", oldTS, 1000, 0.50},
+		{"claude:old:1", "Claude Code", "claude-opus-4-7", "", "", "remote", oldTS.Add(time.Hour), 2000, 2.00},
+		{"claude:old:local", "Claude Code", "claude-opus-4-7", "", "", "local", oldTS, 500, 0.50},
+		{"claude:hot:1", "Claude Code", "claude-opus-4-7", "", "", "remote", hotTS, 300, 0.30},
+	} {
+		if err := database.RawExec(
+			`INSERT INTO usage_records (uuid, log_timestamp, updated_at, source, model, raw_model, model_enum, project, input_tokens, cached_tokens, cache_creation_tokens, output_tokens, cost_usd, file_path, device_id, superseded)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, 'proj', ?, 0, 0, 50, ?, '/f.jsonl', ?, 0)`,
+			r.uuid, r.ts.Format("2006-01-02T15:04:05.000000000Z"), r.ts.Format("2006-01-02T15:04:05.000000000Z"),
+			r.src, r.mdl, r.rawMdl, r.enum, r.in, r.cost, r.dev,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := database.ArchiveColdUsage(hotTS.Add(-48 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify both full handler and minimal LAN handler expose /api/sync/rollups.
+	lanInst := lan.New("local", 19100)
+	for _, tc := range []struct {
+		name    string
+		handler http.Handler
+	}{
+		{"full", web.NewHandler(database, calc, nil, nil, "secret-token", emptyFS)},
+		{"lan", web.NewLANHandler(database, "secret-token", lanInst)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(tc.handler)
+			defer srv.Close()
+
+			// 1. /api/sync/pull MUST serve ONLY the 1 hot row (never archived cold history).
+			req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/sync/pull?limit=100", nil)
+			req.Header.Set("Authorization", "Bearer secret-token")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var pull model.SyncPullResponse
+			if err := json.NewDecoder(resp.Body).Decode(&pull); err != nil {
+				resp.Body.Close()
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if len(pull.Records) != 1 || pull.Records[0].UUID != "claude:hot:1" {
+				t.Fatalf("expected /api/sync/pull to return only 1 hot record, got %+v", pull)
+			}
+
+			// 2. /api/sync/rollups paginates remote rollups & returns variants.
+			req, _ = http.NewRequest(http.MethodGet, srv.URL+"/api/sync/rollups?limit=1&device_id=remote", nil)
+			req.Header.Set("Authorization", "Bearer secret-token")
+			resp, err = http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				resp.Body.Close()
+				t.Fatalf("expected 200 OK from /api/sync/rollups, got %d", resp.StatusCode)
+			}
+			var page1 model.SyncRollupsResponse
+			if err := json.NewDecoder(resp.Body).Decode(&page1); err != nil {
+				resp.Body.Close()
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if len(page1.Rollups) != 1 || !page1.HasMore || page1.NextAfterID == 0 || len(page1.Variants) != 1 {
+				t.Fatalf("unexpected first rollups page: %+v", page1)
+			}
+
+			nextURL := srv.URL + "/api/sync/rollups?limit=1&device_id=remote&skip_variants=1&since=" +
+				page1.NextUpdatedAt.Format(time.RFC3339Nano) + "&after_id=" + strconv.FormatInt(page1.NextAfterID, 10)
+			req, _ = http.NewRequest(http.MethodGet, nextURL, nil)
+			req.Header.Set("Authorization", "Bearer secret-token")
+			resp, err = http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var page2 model.SyncRollupsResponse
+			if err := json.NewDecoder(resp.Body).Decode(&page2); err != nil {
+				resp.Body.Close()
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if len(page2.Rollups) != 1 || page2.HasMore || len(page2.Variants) != 0 {
+				t.Fatalf("unexpected second rollups page: %+v", page2)
+			}
+		})
+	}
+}

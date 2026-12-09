@@ -64,6 +64,9 @@ func runRepairHistory(database *db.DB, calc *calculator.Calculator, deviceID str
 	if err != nil {
 		log.Printf("Antigravity backfill warning: %v", err)
 	}
+	if _, err := supersedeLocalLegacyAntigravityRPC(database, deviceID); err != nil {
+		log.Printf("Antigravity legacy RPC supersede warning: %v", err)
+	}
 
 	supersededGemini, err := database.SupersedeLegacyUsageBySourceFilePathsAndDevices("Gemini CLI", geminiFiles, localRepairDeviceIDs(deviceID))
 	if err != nil {

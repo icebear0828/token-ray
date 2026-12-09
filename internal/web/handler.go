@@ -33,11 +33,11 @@ const maxPluginUpload = 12 << 20
 
 func NewHandlerWithDeps(database *db.DB, calc *calculator.Calculator, wInst *watcher.Watcher, lanControl LANController, token string, distBinFS embed.FS, deps HandlerDeps) http.Handler {
 	mux := http.NewServeMux()
-	// The dashboard polls every 5s; a TTL shorter than that misses on every
-	// poll. 10s keeps results warm across polls while staying near-real-time.
+	// The dashboard polls every 5s and writes invalidate affected scopes
+	// immediately via InvalidateUsage/Clear; 30s keeps idle polls warm.
 	statsCache := deps.StatsCache
 	if statsCache == nil {
-		statsCache = dashboard.NewStatsCache(10 * time.Second)
+		statsCache = dashboard.NewStatsCache(30 * time.Second)
 	}
 
 	mux.HandleFunc("/api/sources", func(w http.ResponseWriter, r *http.Request) {
@@ -125,6 +125,9 @@ func NewHandlerWithDeps(database *db.DB, calc *calculator.Calculator, wInst *wat
 	mux.HandleFunc("/api/sync/pull", syncAuthMiddleware(token, func(w http.ResponseWriter, r *http.Request) {
 		handleSyncPull(w, r, database)
 	}))
+	mux.HandleFunc("/api/sync/rollups", syncAuthMiddleware(token, func(w http.ResponseWriter, r *http.Request) {
+		handleSyncRollups(w, r, database)
+	}))
 
 	mux.HandleFunc("/api/pause", authMiddleware(token, func(w http.ResponseWriter, r *http.Request) {
 		handlePause(w, r, wInst)
@@ -139,7 +142,7 @@ func NewHandlerWithDeps(database *db.DB, calc *calculator.Calculator, wInst *wat
 	if err != nil {
 		panic(err)
 	}
-	mux.Handle("/", http.FileServer(http.FS(staticFS)))
+	mux.Handle("/", newStaticFileHandler(staticFS))
 
 	return gzipMiddleware(mux)
 }

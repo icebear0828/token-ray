@@ -307,6 +307,10 @@ func TestSyncWithPeerFollowsPagination(t *testing.T) {
 	now := time.Now().UTC()
 	calls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/sync/pull" {
+			http.NotFound(w, r)
+			return
+		}
 		calls++
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Query().Get("after_id") == "" {
@@ -357,6 +361,10 @@ func TestSyncWithPeerAcceptsLegacyArrayResponse(t *testing.T) {
 
 	now := time.Now().UTC()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/sync/pull" {
+			http.NotFound(w, r)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode([]model.SyncRecord{{
 			TokenUsage: model.TokenUsage{Source: "Claude Code", Model: "claude-opus-4-7", InputTokens: 400, OutputTokens: 40, Timestamp: now, UUID: "legacy-array-1"},
@@ -378,5 +386,216 @@ func TestSyncWithPeerAcceptsLegacyArrayResponse(t *testing.T) {
 	}
 	if input != 400 || output != 40 {
 		t.Fatalf("expected legacy array response to sync, got input=%d output=%d", input, output)
+	}
+}
+
+func TestSyncWithPeerPullsRollupsAndVariantsAndIgnoresLegacy404(t *testing.T) {
+	t.Run("tiered_peer_rollups_and_variants", func(t *testing.T) {
+		database, _ := testutil.NewTestDBAndCalc(t)
+		defer database.Close()
+
+		now := time.Now().UTC()
+		rollupCalls := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/sync/pull":
+				_ = json.NewEncoder(w).Encode(model.SyncPullResponse{
+					Records: []model.SyncRecord{{
+						TokenUsage: model.TokenUsage{Source: "Claude Code", Model: "claude-opus-4-7", InputTokens: 300, OutputTokens: 30, Timestamp: now, UUID: "hot-1"},
+						CostUSD:    0.30,
+						DeviceID:   "remote",
+						UpdatedAt:  now,
+					}},
+					NextUpdatedAt: now,
+					NextAfterID:   1,
+				})
+			case "/api/sync/rollups":
+				rollupCalls++
+				if r.URL.Query().Get("device_id") != "remote" {
+					_ = json.NewEncoder(w).Encode(model.SyncRollupsResponse{})
+					return
+				}
+				if r.URL.Query().Get("after_id") == "" {
+					_ = json.NewEncoder(w).Encode(model.SyncRollupsResponse{
+						Rollups: []model.SyncRollupRecord{{
+							HourBucket: "2026-11-01 10", DeviceID: "remote", Source: "Antigravity", Model: "gemini-3.8-flash", Project: "p1",
+							Events: 2, InputTokens: 1000, CachedTokens: 400, OutputTokens: 100, CostUSD: 0.50, UpdatedAt: now,
+						}},
+						NextUpdatedAt: now,
+						NextAfterID:   10,
+						HasMore:       true,
+						Variants: []model.SyncVariantRollupRecord{{
+							HourBucket: "2026-11-01 10", DeviceID: "remote", Source: "Antigravity", Model: "gemini-3.8-flash",
+							RawModel: "gemini-3.8-flash-n", ModelEnum: "MODEL_PLACEHOLDER_M319",
+							Events: 2, InputTokens: 1000, CachedTokens: 400, OutputTokens: 100, CostUSD: 0.50,
+							LastSeen: "2026-11-01T10:30:00Z", UpdatedAt: now,
+						}},
+						VariantNextUpdatedAt: now,
+						VariantNextAfterID:   5,
+						VariantHasMore:       false,
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(model.SyncRollupsResponse{
+					Rollups: []model.SyncRollupRecord{{
+						HourBucket: "2026-11-02 11", DeviceID: "remote", Source: "Claude Code", Model: "claude-opus-4-7", Project: "p1",
+						Events: 1, InputTokens: 2000, OutputTokens: 200, CostUSD: 2.00, UpdatedAt: now,
+					}},
+					NextUpdatedAt: now,
+					NextAfterID:   11,
+					HasMore:       false,
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+
+		l := New("local", 19100)
+		peer := testPeerFromServerURL(t, server.URL)
+		l.RecordPeer(peer.ID, peer.IP, peer.HTTPPort)
+		l.syncWithPeer(peer.ID, peer, database, "", map[string]syncCursor{})
+
+		if rollupCalls < 2 {
+			t.Fatalf("expected paginated /api/sync/rollups calls, got %d", rollupCalls)
+		}
+		cost, in, _, _, out, err := database.QueryPeriodStatsAll("remote", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// hot (300/30/$0.30) + rollup1 (1000/100/$0.50) + rollup2 (2000/200/$2.00) = 3300/330/$2.80
+		if in != 3300 || out != 330 || cost < 2.79 || cost > 2.81 {
+			t.Fatalf("expected combined hot+rollup totals 3300/330/$2.80, got in=%d out=%d cost=%f", in, out, cost)
+		}
+		variants, err := database.QueryModelVariantsSince(time.Time{}, "remote", "Antigravity")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(variants) != 1 {
+			t.Fatalf("expected synced Antigravity variant rollup, got %+v", variants)
+		}
+		l.mu.RLock()
+		status := l.activePeers["remote"].SyncStatus
+		l.mu.RUnlock()
+		if status != "ok" {
+			t.Fatalf("expected sync status ok, got %q", status)
+		}
+	})
+
+	t.Run("legacy_peer_404_ignored", func(t *testing.T) {
+		database, _ := testutil.NewTestDBAndCalc(t)
+		defer database.Close()
+
+		now := time.Now().UTC()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/sync/rollups" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(model.SyncPullResponse{
+				Records: []model.SyncRecord{{
+					TokenUsage: model.TokenUsage{Source: "Claude Code", Model: "claude-opus-4-7", InputTokens: 500, OutputTokens: 50, Timestamp: now, UUID: "legacy-1"},
+					CostUSD:    0.50,
+					DeviceID:   "remote",
+					UpdatedAt:  now,
+				}},
+				NextUpdatedAt: now,
+				NextAfterID:   1,
+			})
+		}))
+		defer server.Close()
+
+		l := New("local", 19100)
+		peer := testPeerFromServerURL(t, server.URL)
+		l.RecordPeer(peer.ID, peer.IP, peer.HTTPPort)
+		l.syncWithPeer(peer.ID, peer, database, "", map[string]syncCursor{})
+
+		l.mu.RLock()
+		status := l.activePeers["remote"].SyncStatus
+		errMsg := l.activePeers["remote"].SyncError
+		l.mu.RUnlock()
+		if status != "ok" || errMsg != "" {
+			t.Fatalf("expected legacy 404 on /api/sync/rollups to be gracefully ignored, got status=%q err=%q", status, errMsg)
+		}
+	})
+}
+
+func TestSyncRollupsKeepsZeroCursorUntilRowsArrive(t *testing.T) {
+	database, _ := testutil.NewTestDBAndCalc(t)
+	defer database.Close()
+
+	now := time.Now().UTC()
+	olderUpdatedAt := now.Add(-2 * time.Hour)
+	poll := 0
+	var seenSince []string
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/sync/pull" {
+			_ = json.NewEncoder(w).Encode(model.SyncPullResponse{})
+			return
+		}
+		if r.URL.Path != "/api/sync/rollups" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Query().Get("device_id") != "remote" {
+			_ = json.NewEncoder(w).Encode(model.SyncRollupsResponse{})
+			return
+		}
+		seenSince = append(seenSince, r.URL.Query().Get("since"))
+		poll++
+		if poll == 1 {
+			// Poll 1: peer has not archived rollups yet -> empty response.
+			_ = json.NewEncoder(w).Encode(model.SyncRollupsResponse{})
+			return
+		}
+		// Poll 2: peer now exposes rollups with updated_at = now - 2h.
+		if sinceStr := r.URL.Query().Get("since"); sinceStr != "" {
+			if parsed, err := time.Parse(time.RFC3339Nano, sinceStr); err == nil && parsed.After(olderUpdatedAt) {
+				_ = json.NewEncoder(w).Encode(model.SyncRollupsResponse{})
+				return
+			}
+		}
+		_ = json.NewEncoder(w).Encode(model.SyncRollupsResponse{
+			Rollups: []model.SyncRollupRecord{{
+				HourBucket: "2026-11-05 08", DeviceID: "remote", Source: "Antigravity", Model: "gemini-3.8-flash", Project: "proj",
+				Events: 1, InputTokens: 777, OutputTokens: 77, CostUSD: 0.77, UpdatedAt: olderUpdatedAt,
+			}},
+			NextUpdatedAt: olderUpdatedAt,
+			NextAfterID:   1,
+			Variants: []model.SyncVariantRollupRecord{{
+				HourBucket: "2026-11-05 08", DeviceID: "remote", Source: "Antigravity", Model: "gemini-3.8-flash",
+				RawModel: "gemini-3.8-flash-n", ModelEnum: "MODEL_PLACEHOLDER_M319",
+				Events: 1, InputTokens: 777, OutputTokens: 77, CostUSD: 0.77,
+				LastSeen: "2026-11-05T08:15:00Z", UpdatedAt: olderUpdatedAt,
+			}},
+			VariantNextUpdatedAt: olderUpdatedAt,
+			VariantNextAfterID:   1,
+		})
+	}))
+	defer server.Close()
+
+	l := New("local", 19100)
+	peer := testPeerFromServerURL(t, server.URL)
+	l.RecordPeer(peer.ID, peer.IP, peer.HTTPPort)
+	cursors := make(map[string]syncCursor)
+
+	// Poll 1 (empty)
+	l.syncWithPeer(peer.ID, peer, database, "", cursors)
+	// Poll 2 (now has rollup with older updated_at = now - 2h)
+	l.syncWithPeer(peer.ID, peer, database, "", cursors)
+
+	if len(seenSince) < 2 || seenSince[1] != "" {
+		t.Fatalf("expected second poll after empty rollup response to keep empty since cursor, got %+v", seenSince)
+	}
+	cost, in, _, _, out, err := database.QueryPeriodStatsAll("remote", "Antigravity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in != 777 || out != 77 || cost < 0.76 || cost > 0.78 {
+		t.Fatalf("expected older rollup to be synced on second poll, got in=%d out=%d cost=%f", in, out, cost)
 	}
 }

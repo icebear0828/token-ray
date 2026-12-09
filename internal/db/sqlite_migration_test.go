@@ -75,15 +75,29 @@ func TestLegacyDatabaseMigratesStatsColumnsAndIndexes(t *testing.T) {
 	}
 	defer check.Close()
 	for _, indexName := range []string{
+		"idx_usage_log_ts",
+		"idx_usage_device_uuid",
+		"idx_usage_active_updated_at",
+		"idx_usage_hourly_rollups_device_hour",
+		"idx_usage_hourly_rollups_source_hour",
+		"idx_usage_model_variants_lookup",
+	} {
+		var found string
+		err := check.QueryRow("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?", indexName).Scan(&found)
+		if err != nil {
+			t.Fatalf("expected migrated index %s: %v", indexName, err)
+		}
+	}
+	for _, droppedIndex := range []string{
 		"idx_usage_active_source_log_jd",
 		"idx_usage_active_device_source_log_jd",
 		"idx_usage_active_source_model",
 		"idx_usage_active_source_project",
 	} {
 		var found string
-		err := check.QueryRow("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?", indexName).Scan(&found)
-		if err != nil {
-			t.Fatalf("expected migrated index %s: %v", indexName, err)
+		err := check.QueryRow("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?", droppedIndex).Scan(&found)
+		if err != sql.ErrNoRows {
+			t.Fatalf("expected obsolete heavy index %s to be dropped, got found=%q err=%v", droppedIndex, found, err)
 		}
 	}
 }

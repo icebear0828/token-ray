@@ -807,3 +807,106 @@ func TestAPIStatsCacheInvalidatedByMutations(t *testing.T) {
 		t.Fatalf("expected immediate cache invalidation after DELETE /api/devices: status=%d etag4=%q etag5=%q devices=%+v", status, etag4, etag5, s5.Devices)
 	}
 }
+
+func TestAPIStatsPeriodScopedCalendarHeatmapAndFilteredVariants(t *testing.T) {
+	database, calc := testutil.NewTestDBAndCalc(t)
+	defer database.Close()
+
+	now := time.Now().UTC()
+	todayMidnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+
+	insertAgy := func(uuid, modelName, rawModel, modelEnum string, in, out int, cost float64, ts time.Time) {
+		t.Helper()
+		if err := database.RawExec(
+			`INSERT INTO usage_records (uuid, log_timestamp, updated_at, source, model, raw_model, model_enum, project, input_tokens, cached_tokens, cache_creation_tokens, output_tokens, cost_usd, file_path, device_id, superseded)
+			 VALUES (?, ?, ?, 'Antigravity', ?, ?, ?, 'proj', ?, 0, 0, ?, ?, 'agy-db://c', 'local', 0)`,
+			uuid,
+			ts.UTC().Format("2006-01-02T15:04:05.000000000Z"),
+			ts.UTC().Format("2006-01-02T15:04:05.000000000Z"),
+			modelName, rawModel, modelEnum, in, out, cost,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Historical + recent rows spanning 100 days.
+	insertAgy("neon-m535", "gemini-4-neon", "gemini-4-neon", "MODEL_PLACEHOLDER_M535", 1000, 100, 0.50, todayMidnight.AddDate(0, 0, -100).Add(12*time.Hour))
+	insertAgy("neon-m532", "gemini-4-neon", "gemini-4-neon", "MODEL_PLACEHOLDER_M532", 1000, 100, 0.50, todayMidnight.AddDate(0, 0, -10).Add(12*time.Hour))
+	insertAgy("opus-high", "claude-opus-5-5", "claude-opus-5-5-high", "MODEL_PLACEHOLDER_M402", 500, 50, 0.75, now.Add(-20*time.Minute))
+	insertAgy("flash-empty", "gemini-3.8-flash", "", "MODEL_PLACEHOLDER_M318", 999, 99, 1.00, now.Add(-20*time.Minute))
+	insertAgy("flash-n", "gemini-3.8-flash", "gemini-3.8-flash-n", "MODEL_PLACEHOLDER_M319", 800, 80, 0.20, now.Add(-20*time.Minute))
+	insertAgy("flash-base", "gemini-3.8-flash", "gemini-3.8-flash", "MODEL_PLACEHOLDER_M300", 400, 40, 0.10, now.Add(-20*time.Minute))
+
+	handler := web.NewHandler(database, calc, nil, nil, "", emptyFS)
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	// 1. Verify calendar_heatmap day counts follow selected period over HTTP.
+	periodExpectations := []struct {
+		period   string
+		wantDays int
+	}{
+		{"24h", 2},
+		{"7d", 7},
+		{"30d", 30},
+		{"3mo", 90},
+		{"6mo", 180},
+		{"1y", 365},
+		{"ALL", 101},
+	}
+	etags := make(map[string]string)
+	for _, tc := range periodExpectations {
+		resp, err := http.Get(srv.URL + "/api/stats?detail=summary&period=" + tc.period)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var data model.StatsResponse
+		if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+			resp.Body.Close()
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("period=%s status=%d", tc.period, resp.StatusCode)
+		}
+		if len(data.Charts.CalendarHeatmap) != tc.wantDays {
+			t.Fatalf("period=%s expected %d heatmap days, got %d", tc.period, tc.wantDays, len(data.Charts.CalendarHeatmap))
+		}
+		etags[tc.period] = resp.Header.Get("ETag")
+	}
+	if etags["7d"] == etags["30d"] || etags["30d"] == etags["ALL"] {
+		t.Fatalf("expected distinct ETags across periods, got %+v", etags)
+	}
+
+	// 2. Verify detail=details filters effort-only/empty variants while keeping genuine variants.
+	detResp, err := http.Get(srv.URL + "/api/stats?detail=details&period=ALL")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer detResp.Body.Close()
+	if detResp.StatusCode != http.StatusOK {
+		t.Fatalf("details status=%d", detResp.StatusCode)
+	}
+	var det model.StatsResponse
+	if err := json.NewDecoder(detResp.Body).Decode(&det); err != nil {
+		t.Fatal(err)
+	}
+	models := make(map[string]model.ModelStats)
+	for _, s := range det.Sources {
+		if s.Name == "Antigravity" {
+			for _, m := range s.Models {
+				models[m.Model] = m
+			}
+		}
+	}
+	if len(models["gemini-4-neon"].Variants) != 0 {
+		t.Fatalf("expected gemini-4-neon variants omitted over HTTP, got %+v", models["gemini-4-neon"].Variants)
+	}
+	if len(models["claude-opus-5-5"].Variants) != 0 {
+		t.Fatalf("expected claude-opus-5-5 variants omitted over HTTP, got %+v", models["claude-opus-5-5"].Variants)
+	}
+	flash := models["gemini-3.8-flash"]
+	if len(flash.Variants) != 2 || flash.Variants[0].RawModel != "gemini-3.8-flash-n" || flash.Variants[1].RawModel != "gemini-3.8-flash" {
+		t.Fatalf("expected 2 clean variants for gemini-3.8-flash over HTTP, got %+v", flash.Variants)
+	}
+}

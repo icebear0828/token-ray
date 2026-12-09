@@ -13,26 +13,62 @@ import (
 // dateSuffixRe matches trailing date suffixes like -20250929, -20251101.
 var dateSuffixRe = regexp.MustCompile(`-\d{8}$`)
 
+// variantSuffixes lists known named variant suffixes in longest-first order
+// so multi-segment suffixes (e.g. -extra-low) match before shorter tails (-low).
+var variantSuffixes = []string{
+	"-extra-low",
+	"-thinking",
+	"-preview",
+	"-xhigh",
+	"-medium",
+	"-high",
+	"-low",
+}
+
+// stripOneVariantSuffix strips one trailing date, effort/tier, thinking/preview,
+// or single-letter internal rollout suffix (e.g. -n, -a, -b, -c, -d).
+func stripOneVariantSuffix(model string) (string, bool) {
+	if trimmed := dateSuffixRe.ReplaceAllString(model, ""); trimmed != model && trimmed != "" && !strings.HasSuffix(trimmed, "-") {
+		return trimmed, true
+	}
+	for _, suffix := range variantSuffixes {
+		if strings.HasSuffix(model, suffix) {
+			prefix := model[:len(model)-len(suffix)]
+			if len(prefix) > 0 && prefix[len(prefix)-1] != '-' {
+				return prefix, true
+			}
+		}
+	}
+	// Single lowercase ASCII letter internal variant suffix (e.g. -n, -a, -b).
+	// Require prefix length >= 2 (and not ending in '-') so short strings like "a-b"
+	// or bare "-n" are not mangled.
+	if len(model) >= 4 && model[len(model)-2] == '-' {
+		last := model[len(model)-1]
+		if last >= 'a' && last <= 'z' && model[len(model)-3] != '-' {
+			return model[:len(model)-2], true
+		}
+	}
+	return model, false
+}
+
 // NormalizeModelName strips known variant suffixes from a model name so that
 // unknown variants fall back to their base model's pricing.
 //
-// Rules applied:
+// Rules applied repeatedly until stable:
 //  1. Strip trailing date suffix (e.g. -20250929)
-//  2. Repeatedly strip known variant suffixes (-thinking, -preview) until stable
+//  2. Strip known variant/effort suffixes (-extra-low, -thinking, -preview, -xhigh, -medium, -high, -low)
+//  3. Strip single-letter internal rollout suffixes (e.g. -n, -a, -b, -c, -d)
 //
 // The function returns the stripped name. If no stripping applies the input is
 // returned unchanged.
 func NormalizeModelName(model string) string {
-	model = dateSuffixRe.ReplaceAllString(model, "")
 	for {
-		prev := model
-		model = strings.TrimSuffix(model, "-thinking")
-		model = strings.TrimSuffix(model, "-preview")
-		if model == prev {
-			break
+		next, stripped := stripOneVariantSuffix(model)
+		if !stripped {
+			return model
 		}
+		model = next
 	}
-	return model
 }
 
 type ModelPrice struct {
@@ -145,27 +181,25 @@ func (c *Calculator) lookupPrice(model string) (ModelPrice, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	// 1. Exact match
+	// 1. Exact match always wins (preserves e.g. gemini-3-pro-high, claude-opus-4-6).
 	if p, ok := c.prices.Models[model]; ok {
 		return p, true
 	}
 
-	// 2. Date-stripped fallback (e.g. custom-preview-only-20260501 -> custom-preview-only)
-	dateStripped := dateSuffixRe.ReplaceAllString(model, "")
-	if dateStripped != model {
-		if p, ok := c.prices.Models[dateStripped]; ok {
+	// 2. Progressive suffix stripping so intermediate exact entries win
+	//    (e.g. custom-preview-only-20260501 -> custom-preview-only,
+	//    gemini-3-pro-high-n -> gemini-3-pro-high) before stripping further.
+	candidate := model
+	for {
+		next, stripped := stripOneVariantSuffix(candidate)
+		if !stripped {
+			return ModelPrice{}, false
+		}
+		if p, ok := c.prices.Models[next]; ok {
 			return p, true
 		}
+		candidate = next
 	}
-
-	// 3. Progressive/fully normalized fallback
-	normalized := NormalizeModelName(dateStripped)
-	if normalized != dateStripped {
-		if p, ok := c.prices.Models[normalized]; ok {
-			return p, true
-		}
-	}
-	return ModelPrice{}, false
 }
 
 // CalculateCost takes the specific token metrics and returns the estimated USD cost.

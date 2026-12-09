@@ -88,6 +88,13 @@ type OffsetIndex interface {
 	AllOffsets() (map[string]int64, error)
 }
 
+// OffsetVersioner is an optional interface implemented by sinks backed by an
+// in-memory offset cache. Scanners can compare OffsetVersion() across ticks to
+// skip re-copying the full offset map when nothing has changed.
+type OffsetVersioner interface {
+	OffsetVersion() uint64
+}
+
 // TxRunner is implemented by sinks that can batch writes into one transaction.
 // The sink passed to fn is only valid inside the call; its notifications are
 // delivered after the transaction commits.

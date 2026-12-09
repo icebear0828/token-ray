@@ -14,6 +14,7 @@ const (
 	OffsetKey  = "codex:logs_2.sqlite:id"
 
 	sessionOffsetPrefix = "codex:session:"
+	defaultHotWindow    = 24 * time.Hour
 )
 
 type Scanner struct {
@@ -22,9 +23,17 @@ type Scanner struct {
 	LogsPath    string
 	SessionsDir string
 
-	mu           sync.Mutex
-	lastFull     time.Time
-	fullInterval time.Duration
+	mu               sync.Mutex
+	lastFull         time.Time
+	fullInterval     time.Duration
+	hotWindow        time.Duration
+	hotSessions      map[string]struct{}
+	hasSessionTotals bool
+	supersededLegacy bool
+	offsetsCache     map[string]int64
+	offsetsVer       uint64
+	hasOffsetsVer    bool
+	sessionStatHook  func(path string)
 
 	threadsMu    sync.Mutex
 	threads      map[string]threadInfo
@@ -69,13 +78,18 @@ func NewWithSessionPaths(sink source.Sink, statePath string, logsPath string, se
 func (s *Scanner) SetSink(sink source.Sink) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.sink = sink
+	if s.sink != sink {
+		s.sink = sink
+		s.supersededLegacy = false
+		s.hasOffsetsVer = false
+		s.offsetsCache = nil
+	}
 }
 
 // Scan imports Codex usage from session JSONL totals when available, falling
 // back to response.completed telemetry from ~/.codex/logs_2.sqlite. Session
 // directories are walked at most once per fullInterval; the ticks in between
-// only stat the session files already recorded in scan_offsets.
+// only stat active (hot) session files.
 func (s *Scanner) Scan() (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -92,18 +106,30 @@ func (s *Scanner) Scan() (int, error) {
 	}
 
 	sessionCount, hasSessionTotals, err := s.scanSessions(threads, full, offsets)
+	s.syncOffsetVersion()
 	if err != nil {
 		return sessionCount, err
 	}
 	if hasSessionTotals {
-		if _, err := s.sink.Supersede(SourceName, s.LogsPath, s.sink.DeviceID(), "codex:"); err != nil {
-			return sessionCount, err
+		if !s.supersededLegacy || sessionCount > 0 {
+			if _, err := s.sink.Supersede(SourceName, s.LogsPath, s.sink.DeviceID(), "codex:"); err != nil {
+				return sessionCount, err
+			}
+			s.supersededLegacy = true
 		}
 		return sessionCount, nil
 	}
 
 	logCount, err := s.scanLogs(threads)
+	s.syncOffsetVersion()
 	return sessionCount + logCount, err
+}
+
+func (s *Scanner) effectiveHotWindow() time.Duration {
+	if s.hotWindow <= 0 {
+		return defaultHotWindow
+	}
+	return s.hotWindow
 }
 
 func (s *Scanner) shouldFullScan() bool {
@@ -119,6 +145,24 @@ func (s *Scanner) shouldFullScan() bool {
 }
 
 func (s *Scanner) allOffsets() (map[string]int64, bool) {
+	if ver, ok := s.sink.(source.OffsetVersioner); ok {
+		cur := ver.OffsetVersion()
+		if s.hasOffsetsVer && s.offsetsCache != nil && cur == s.offsetsVer {
+			return s.offsetsCache, true
+		}
+		index, ok := s.sink.(source.OffsetIndex)
+		if !ok {
+			return nil, false
+		}
+		offsets, err := index.AllOffsets()
+		if err != nil {
+			return nil, false
+		}
+		s.offsetsCache = offsets
+		s.offsetsVer = cur
+		s.hasOffsetsVer = true
+		return offsets, true
+	}
 	index, ok := s.sink.(source.OffsetIndex)
 	if !ok {
 		return nil, false
@@ -128,6 +172,13 @@ func (s *Scanner) allOffsets() (map[string]int64, bool) {
 		return nil, false
 	}
 	return offsets, true
+}
+
+func (s *Scanner) syncOffsetVersion() {
+	if ver, ok := s.sink.(source.OffsetVersioner); ok && s.offsetsCache != nil {
+		s.offsetsVer = ver.OffsetVersion()
+		s.hasOffsetsVer = true
+	}
 }
 
 func (s *Scanner) offsetFor(offsets map[string]int64, key string) (int64, error) {

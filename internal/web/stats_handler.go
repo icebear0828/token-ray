@@ -47,13 +47,14 @@ func handleStats(w http.ResponseWriter, r *http.Request, database *db.DB, calc *
 		return
 	}
 
-	payload, etag, err := statsCache.GetJSON(dashboard.StatsCacheKey{
+	cacheKey := dashboard.StatsCacheKey{
 		DeviceID: deviceID,
 		Source:   source,
 		Period:   period,
 		Detail:   detail,
 		IsPaused: isPaused,
-	}, build)
+	}
+	payload, etag, err := statsCache.GetJSON(cacheKey, build)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -67,6 +68,16 @@ func handleStats(w http.ResponseWriter, r *http.Request, database *db.DB, calc *
 	}
 
 	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodHead && acceptsGzip(r.Header.Get("Accept-Encoding")) {
+		if gz, gzErr := statsCache.GetGzipJSON(cacheKey, payload, etag); gzErr == nil && len(gz) > 0 {
+			w.Header().Set("Content-Encoding", "gzip")
+			if etag != "" && !strings.HasPrefix(etag, "W/") {
+				w.Header().Set("ETag", "W/"+etag)
+			}
+			_, _ = w.Write(gz)
+			return
+		}
+	}
 	_, _ = w.Write(payload)
 }
 

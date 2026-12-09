@@ -24,6 +24,18 @@ export interface PeriodStats {
   cache_hit_rate: number; // 0-100
 }
 
+export interface ModelVariant {
+  raw_model: string;
+  model_enum?: string;
+  events: number;
+  input_tokens: number;
+  cached_tokens: number;
+  cache_creation_tokens: number;
+  output_tokens: number;
+  cost_usd: number;
+  last_seen: string; // RFC3339 UTC
+}
+
 export interface ModelStats {
   model: string;
   events: number;
@@ -40,6 +52,7 @@ export interface ModelStats {
   cached_price_per_m: number;
   cache_creation_price_per_m: number;
   output_price_per_m: number;
+  variants?: ModelVariant[];
 }
 
 export interface SourceStats {

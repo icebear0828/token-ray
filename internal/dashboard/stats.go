@@ -84,7 +84,7 @@ func BuildStats(database *db.DB, calc *calculator.Calculator, deviceID string, s
 }
 
 // BuildStatsWithCache constructs the full dashboard stats response while reusing
-// period-invariant slices (periods, 30-day heatmap/tool share, devices) cached in cache.
+// period-invariant slices (periods, 30-day tool share, devices) cached in cache.
 func BuildStatsWithCache(cache *StatsCache, database *db.DB, calc *calculator.Calculator, deviceID string, source string, period string, isPaused bool) (*model.StatsResponse, error) {
 	now := time.Now().UTC()
 
@@ -93,21 +93,25 @@ func BuildStatsWithCache(cache *StatsCache, database *db.DB, calc *calculator.Ca
 	since := PeriodSince(now, period)
 
 	var (
-		shared      sharedStatsValue
-		granularity string
-		dailyCosts  []model.DailyCostBucket
-		stats       []db.ModelStat
-		deviceInfos []model.DeviceInfo
-		projects    []model.ProjectStat
-		errShared   error
-		errDaily    error
-		errStats    error
-		errDevices  error
-		errProjects error
+		shared          sharedStatsValue
+		granularity     string
+		dailyCosts      []model.DailyCostBucket
+		calendarHeatmap []model.CalendarHeatmapBucket
+		stats           []db.ModelStat
+		variants        map[db.ModelVariantKey][]model.ModelVariant
+		deviceInfos     []model.DeviceInfo
+		projects        []model.ProjectStat
+		errShared       error
+		errDaily        error
+		errHeatmap      error
+		errStats        error
+		errVariants     error
+		errDevices      error
+		errProjects     error
 	)
 
 	var wg sync.WaitGroup
-	wg.Add(5)
+	wg.Add(7)
 	go func() {
 		defer wg.Done()
 		shared, errShared = getSharedSummary(cache, database, now, deviceID, source)
@@ -118,7 +122,15 @@ func BuildStatsWithCache(cache *StatsCache, database *db.DB, calc *calculator.Ca
 	}()
 	go func() {
 		defer wg.Done()
+		calendarHeatmap, errHeatmap = buildCalendarHeatmap(database, now, deviceID, source, period)
+	}()
+	go func() {
+		defer wg.Done()
 		stats, errStats = database.QueryStatsSince(since, deviceID, source)
+	}()
+	go func() {
+		defer wg.Done()
+		variants, errVariants = database.QueryModelVariantsSince(since, deviceID, source)
 	}()
 	go func() {
 		defer wg.Done()
@@ -130,20 +142,20 @@ func BuildStatsWithCache(cache *StatsCache, database *db.DB, calc *calculator.Ca
 	}()
 	wg.Wait()
 
-	for _, err := range []error{errShared, errDaily, errStats, errDevices, errProjects} {
+	for _, err := range []error{errShared, errDaily, errHeatmap, errStats, errVariants, errDevices, errProjects} {
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	sources := buildSourcesFromModelStats(stats, calc)
+	sources := buildSourcesFromModelStats(stats, variants, calc)
 
 	return &model.StatsResponse{
 		Periods: shared.Periods,
 		Charts: model.StatsCharts{
 			Granularity:     granularity,
 			DailyCosts:      dailyCosts,
-			CalendarHeatmap: shared.CalendarHeatmap,
+			CalendarHeatmap: calendarHeatmap,
 			ToolShare:       shared.ToolShare,
 		},
 		Sources:  sources,
@@ -158,7 +170,7 @@ func BuildStatsSummary(database *db.DB, calc *calculator.Calculator, deviceID st
 }
 
 // BuildStatsSummaryWithCache constructs the summary stats response while reusing
-// period-invariant slices (periods, 30-day heatmap/tool share, devices) cached in cache.
+// period-invariant slices (periods, 30-day tool share, devices) cached in cache.
 func BuildStatsSummaryWithCache(cache *StatsCache, database *db.DB, _ *calculator.Calculator, deviceID string, source string, period string, isPaused bool) (*model.StatsResponse, error) {
 	now := time.Now().UTC()
 	deviceID = normalizeDeviceID(deviceID)
@@ -166,19 +178,21 @@ func BuildStatsSummaryWithCache(cache *StatsCache, database *db.DB, _ *calculato
 	since := PeriodSince(now, period)
 
 	var (
-		shared      sharedStatsValue
-		granularity string
-		dailyCosts  []model.DailyCostBucket
-		stats       []db.SourceTotalStat
-		deviceInfos []model.DeviceInfo
-		errShared   error
-		errDaily    error
-		errStats    error
-		errDevices  error
+		shared          sharedStatsValue
+		granularity     string
+		dailyCosts      []model.DailyCostBucket
+		calendarHeatmap []model.CalendarHeatmapBucket
+		stats           []db.SourceTotalStat
+		deviceInfos     []model.DeviceInfo
+		errShared       error
+		errDaily        error
+		errHeatmap      error
+		errStats        error
+		errDevices      error
 	)
 
 	var wg sync.WaitGroup
-	wg.Add(4)
+	wg.Add(5)
 	go func() {
 		defer wg.Done()
 		shared, errShared = getSharedSummary(cache, database, now, deviceID, source)
@@ -186,6 +200,10 @@ func BuildStatsSummaryWithCache(cache *StatsCache, database *db.DB, _ *calculato
 	go func() {
 		defer wg.Done()
 		granularity, dailyCosts, errDaily = buildDailyCosts(database, now, deviceID, source, period)
+	}()
+	go func() {
+		defer wg.Done()
+		calendarHeatmap, errHeatmap = buildCalendarHeatmap(database, now, deviceID, source, period)
 	}()
 	go func() {
 		defer wg.Done()
@@ -197,7 +215,7 @@ func BuildStatsSummaryWithCache(cache *StatsCache, database *db.DB, _ *calculato
 	}()
 	wg.Wait()
 
-	for _, err := range []error{errShared, errDaily, errStats, errDevices} {
+	for _, err := range []error{errShared, errDaily, errHeatmap, errStats, errDevices} {
 		if err != nil {
 			return nil, err
 		}
@@ -225,7 +243,7 @@ func BuildStatsSummaryWithCache(cache *StatsCache, database *db.DB, _ *calculato
 		Charts: model.StatsCharts{
 			Granularity:     granularity,
 			DailyCosts:      dailyCosts,
-			CalendarHeatmap: shared.CalendarHeatmap,
+			CalendarHeatmap: calendarHeatmap,
 			ToolShare:       shared.ToolShare,
 		},
 		Sources:  sources,
@@ -241,16 +259,22 @@ func BuildStatsDetails(database *db.DB, calc *calculator.Calculator, deviceID st
 
 	var (
 		stats       []db.ModelStat
+		variants    map[db.ModelVariantKey][]model.ModelVariant
 		projects    []model.ProjectStat
 		errStats    error
+		errVariants error
 		errProjects error
 	)
 
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		stats, errStats = database.QueryStatsSince(since, deviceID, source)
+	}()
+	go func() {
+		defer wg.Done()
+		variants, errVariants = database.QueryModelVariantsSince(since, deviceID, source)
 	}()
 	go func() {
 		defer wg.Done()
@@ -261,11 +285,14 @@ func BuildStatsDetails(database *db.DB, calc *calculator.Calculator, deviceID st
 	if errStats != nil {
 		return nil, errStats
 	}
+	if errVariants != nil {
+		return nil, errVariants
+	}
 	if errProjects != nil {
 		return nil, errProjects
 	}
 
-	sources := buildSourcesFromModelStats(stats, calc)
+	sources := buildSourcesFromModelStats(stats, variants, calc)
 
 	return &model.StatsResponse{
 		Sources:  sources,
@@ -295,46 +322,39 @@ func getDeviceInfos(cache *StatsCache, database *db.DB) ([]model.DeviceInfo, err
 }
 
 func buildSharedSummary(database *db.DB, now time.Time, deviceID string, source string) (sharedStatsValue, error) {
-	const chartDays = 30
+	const toolShareDays = 30
 	today := startOfDay(now)
-	heatmapStart := today.AddDate(0, 0, -(chartDays - 1))
-	heatmapEnd := heatmapStart.AddDate(0, 0, chartDays)
+	toolShareStart := today.AddDate(0, 0, -(toolShareDays - 1))
+	toolShareEnd := toolShareStart.AddDate(0, 0, toolShareDays)
 
 	var (
 		periods    []model.PeriodCost
-		heatmap    []model.CalendarHeatmapBucket
 		toolShare  []model.ToolShareBucket
 		errPeriods error
-		errHeatmap error
 		errShare   error
 	)
 
 	var wg sync.WaitGroup
-	wg.Add(3)
+	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		periods, errPeriods = buildPeriodCosts(database, now, deviceID, source)
 	}()
 	go func() {
 		defer wg.Done()
-		heatmap, errHeatmap = database.QueryCalendarHeatmapBuckets(heatmapStart, heatmapEnd, deviceID, source)
-	}()
-	go func() {
-		defer wg.Done()
-		toolShare, errShare = database.QueryToolShareBuckets(heatmapStart, heatmapEnd, deviceID, "")
+		toolShare, errShare = database.QueryToolShareBuckets(toolShareStart, toolShareEnd, deviceID, "")
 	}()
 	wg.Wait()
 
-	for _, err := range []error{errPeriods, errHeatmap, errShare} {
+	for _, err := range []error{errPeriods, errShare} {
 		if err != nil {
 			return sharedStatsValue{}, err
 		}
 	}
 
 	return sharedStatsValue{
-		Periods:         periods,
-		CalendarHeatmap: fillCalendarHeatmap(heatmapStart, chartDays, heatmap),
-		ToolShare:       toolShare,
+		Periods:   periods,
+		ToolShare: toolShare,
 	}, nil
 }
 
@@ -345,6 +365,96 @@ func buildDailyCosts(database *db.DB, now time.Time, deviceID string, source str
 		return "", nil, err
 	}
 	return granularity, fillCostBuckets(granularity, start, end, count, costBuckets), nil
+}
+
+const defaultEmptyHeatmapDays = 30
+
+func buildCalendarHeatmap(database *db.DB, now time.Time, deviceID string, source string, period string) ([]model.CalendarHeatmapBucket, error) {
+	queryStart, queryEnd, fillStart, days := heatmapWindow(now, period)
+	buckets, err := database.QueryCalendarHeatmapBuckets(queryStart, queryEnd, deviceID, source)
+	if err != nil {
+		return nil, err
+	}
+	if days == 0 {
+		today := startOfDay(now.UTC())
+		if len(buckets) == 0 {
+			days = defaultEmptyHeatmapDays
+			fillStart = today.AddDate(0, 0, -(days - 1))
+		} else {
+			firstDay := parseBucketStart(db.BucketDaily, buckets[0].Date)
+			if firstDay.IsZero() || firstDay.After(today) {
+				firstDay = today
+			}
+			fillStart = firstDay
+			days = calendarDaysInclusive(fillStart, today)
+		}
+	}
+	return fillCalendarHeatmap(fillStart, days, buckets), nil
+}
+
+// heatmapWindow resolves the query bounds and calendar fill range (UTC) for a
+// period. days == 0 signals ALL (derive fill start from the earliest bucket).
+func heatmapWindow(now time.Time, period string) (queryStart time.Time, queryEnd time.Time, fillStart time.Time, days int) {
+	now = now.UTC()
+	today := startOfDay(now)
+	tomorrow := today.AddDate(0, 0, 1)
+
+	switch CanonicalPeriod(period) {
+	case "1h":
+		queryStart = now.Add(-1 * time.Hour)
+		queryEnd = now.Add(time.Millisecond)
+		if queryEnd.After(tomorrow) {
+			queryEnd = tomorrow
+		}
+		fillStart = startOfDay(queryStart)
+		days = calendarDaysInclusive(fillStart, today)
+	case "24h":
+		queryStart = now.Add(-24 * time.Hour)
+		queryEnd = now.Add(time.Millisecond)
+		if queryEnd.After(tomorrow) {
+			queryEnd = tomorrow
+		}
+		fillStart = startOfDay(queryStart)
+		days = calendarDaysInclusive(fillStart, today)
+	case "7d":
+		days = 7
+		queryStart = today.AddDate(0, 0, -(days - 1))
+		queryEnd = tomorrow
+		fillStart = queryStart
+	case "30d":
+		days = 30
+		queryStart = today.AddDate(0, 0, -(days - 1))
+		queryEnd = tomorrow
+		fillStart = queryStart
+	case "3mo":
+		days = 90
+		queryStart = today.AddDate(0, 0, -(days - 1))
+		queryEnd = tomorrow
+		fillStart = queryStart
+	case "6mo":
+		days = 180
+		queryStart = today.AddDate(0, 0, -(days - 1))
+		queryEnd = tomorrow
+		fillStart = queryStart
+	case "1y":
+		days = 365
+		queryStart = today.AddDate(0, 0, -(days - 1))
+		queryEnd = tomorrow
+		fillStart = queryStart
+	default:
+		queryStart = time.Time{}
+		queryEnd = tomorrow
+		fillStart = time.Time{}
+		days = 0
+	}
+	return queryStart, queryEnd, fillStart, days
+}
+
+func calendarDaysInclusive(startDay time.Time, endDay time.Time) int {
+	if endDay.Before(startDay) {
+		return 1
+	}
+	return int(endDay.Sub(startDay)/(24*time.Hour)) + 1
 }
 
 func normalizeDeviceID(deviceID string) string {
@@ -558,7 +668,66 @@ func fillCalendarHeatmap(start time.Time, days int, buckets []model.CalendarHeat
 	return filled
 }
 
-func buildSourcesFromModelStats(stats []db.ModelStat, calc *calculator.Calculator) []model.SourceStats {
+var effortOrThinkingSuffixes = []string{
+	"-extra-low",
+	"-xhigh",
+	"-high",
+	"-medium",
+	"-low",
+	"-thinking",
+}
+
+func stripEffortOrThinkingSuffix(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	for {
+		trimmed := s
+		for _, suffix := range effortOrThinkingSuffixes {
+			if strings.HasSuffix(trimmed, suffix) {
+				trimmed = strings.TrimSuffix(trimmed, suffix)
+				break
+			}
+		}
+		if trimmed == s {
+			return s
+		}
+		s = trimmed
+	}
+}
+
+func filterGenuineModelVariants(baseModel string, variants []model.ModelVariant) []model.ModelVariant {
+	if len(variants) == 0 {
+		return nil
+	}
+	baseNormalized := stripEffortOrThinkingSuffix(baseModel)
+	cleaned := make([]model.ModelVariant, 0, len(variants))
+	hasGenuine := false
+	for _, v := range variants {
+		raw := strings.TrimSpace(v.RawModel)
+		if raw == "" {
+			continue
+		}
+		v.RawModel = raw
+		cleaned = append(cleaned, v)
+		if stripEffortOrThinkingSuffix(raw) != baseNormalized {
+			hasGenuine = true
+		}
+	}
+	if !hasGenuine {
+		return nil
+	}
+	slices.SortFunc(cleaned, func(a, b model.ModelVariant) int {
+		if c := cmp.Compare(b.Events, a.Events); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(b.CostUSD, a.CostUSD); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.RawModel, b.RawModel)
+	})
+	return cleaned
+}
+
+func buildSourcesFromModelStats(stats []db.ModelStat, variants map[db.ModelVariantKey][]model.ModelVariant, calc *calculator.Calculator) []model.SourceStats {
 	sources := make([]model.SourceStats, 0, 8)
 	for _, s := range stats {
 		idx := -1
@@ -577,6 +746,10 @@ func buildSourcesFromModelStats(stats []db.ModelStat, calc *calculator.Calculato
 		}
 		src := &sources[idx]
 		price, _ := calc.GetModelPrice(s.Model)
+		var modelVariants []model.ModelVariant
+		if len(variants) > 0 {
+			modelVariants = filterGenuineModelVariants(s.Model, variants[db.ModelVariantKey{Source: s.Source, Model: s.Model}])
+		}
 		src.Models = append(src.Models, model.ModelStats{
 			Model:                  s.Model,
 			Events:                 s.Events,
@@ -593,6 +766,7 @@ func buildSourcesFromModelStats(stats []db.ModelStat, calc *calculator.Calculato
 			CachedPricePerM:        price.CachedPricePerM,
 			CacheCreationPricePerM: price.CacheCreationPricePerM,
 			OutputPricePerM:        price.OutputPricePerM,
+			Variants:               modelVariants,
 		})
 		src.TotalInput += s.InputTokens
 		src.TotalCached += s.CachedTokens

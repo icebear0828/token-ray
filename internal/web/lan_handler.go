@@ -26,6 +26,9 @@ func NewLANHandler(database *db.DB, token string, lanInst *lan.LAN) http.Handler
 	mux.HandleFunc("/api/sync/pull", syncAuthMiddleware(token, func(w http.ResponseWriter, r *http.Request) {
 		handleSyncPull(w, r, database)
 	}))
+	mux.HandleFunc("/api/sync/rollups", syncAuthMiddleware(token, func(w http.ResponseWriter, r *http.Request) {
+		handleSyncRollups(w, r, database)
+	}))
 	return mux
 }
 

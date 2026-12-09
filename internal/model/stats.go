@@ -4,23 +4,38 @@ import "time"
 
 // --- Shared types used by both web/handler.go and desktop/app.go ---
 
+// ModelVariant represents per-raw-model / placeholder-enum usage rolled up
+// under a canonical base model (currently populated for Antigravity).
+type ModelVariant struct {
+	RawModel            string  `json:"raw_model"`
+	ModelEnum           string  `json:"model_enum,omitempty"`
+	Events              int     `json:"events"`
+	InputTokens         int     `json:"input_tokens"`
+	CachedTokens        int     `json:"cached_tokens"`
+	CacheCreationTokens int     `json:"cache_creation_tokens"`
+	OutputTokens        int     `json:"output_tokens"`
+	CostUSD             float64 `json:"cost_usd"`
+	LastSeen            string  `json:"last_seen"` // RFC3339 UTC
+}
+
 // ModelStats represents per-model aggregated usage and cost.
 type ModelStats struct {
-	Model                  string  `json:"model"`
-	Events                 int     `json:"events"`
-	InputTokens            int     `json:"input_tokens"`
-	CachedTokens           int     `json:"cached_tokens"`
-	CacheCreationTokens    int     `json:"cache_creation_tokens"`
-	OutputTokens           int     `json:"output_tokens"`
-	TimedOutputTokens      int     `json:"timed_output_tokens"`
-	DurationMS             int64   `json:"duration_ms"`
-	TimedEvents            int     `json:"timed_events"`
-	TotalCost              float64 `json:"total_cost"`
-	CacheHitRate           float64 `json:"cache_hit_rate"`
-	InputPricePerM         float64 `json:"input_price_per_m"`
-	CachedPricePerM        float64 `json:"cached_price_per_m"`
-	CacheCreationPricePerM float64 `json:"cache_creation_price_per_m"`
-	OutputPricePerM        float64 `json:"output_price_per_m"`
+	Model                  string         `json:"model"`
+	Events                 int            `json:"events"`
+	InputTokens            int            `json:"input_tokens"`
+	CachedTokens           int            `json:"cached_tokens"`
+	CacheCreationTokens    int            `json:"cache_creation_tokens"`
+	OutputTokens           int            `json:"output_tokens"`
+	TimedOutputTokens      int            `json:"timed_output_tokens"`
+	DurationMS             int64          `json:"duration_ms"`
+	TimedEvents            int            `json:"timed_events"`
+	TotalCost              float64        `json:"total_cost"`
+	CacheHitRate           float64        `json:"cache_hit_rate"`
+	InputPricePerM         float64        `json:"input_price_per_m"`
+	CachedPricePerM        float64        `json:"cached_price_per_m"`
+	CacheCreationPricePerM float64        `json:"cache_creation_price_per_m"`
+	OutputPricePerM        float64        `json:"output_price_per_m"`
+	Variants               []ModelVariant `json:"variants,omitempty"`
 }
 
 // SourceStats represents per-source (e.g., "Claude Code") aggregated usage.

@@ -384,3 +384,82 @@ func TestUpsertSyncRecordDoesNotReviveNewerSupersededLegacyRow(t *testing.T) {
 		}
 	}
 }
+
+func TestUpsertSyncRecordsAndRollupsBatch(t *testing.T) {
+	database, err := db.New(filepath.Join(t.TempDir(), "batch.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	base := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	records := []model.SyncRecord{
+		{
+			TokenUsage: model.TokenUsage{Source: "Claude Code", Model: "claude-opus-4-7", Project: "alpha", InputTokens: 500, OutputTokens: 50, Timestamp: base, UUID: "batch-u1"},
+			CostUSD:    1.2,
+			FilePath:   "/a.jsonl",
+			DeviceID:   "peer-a",
+			UpdatedAt:  base,
+		},
+		{
+			TokenUsage: model.TokenUsage{Source: "Antigravity", Model: "gemini-4-neon", Project: "beta", InputTokens: 800, OutputTokens: 80, Timestamp: base.Add(time.Minute), UUID: "batch-u2"},
+			CostUSD:    2.3,
+			FilePath:   "agy-db://c1",
+			DeviceID:   "peer-a",
+			UpdatedAt:  base.Add(time.Minute),
+		},
+	}
+	if err := database.UpsertSyncRecordsBatch(records); err != nil {
+		t.Fatalf("UpsertSyncRecordsBatch: %v", err)
+	}
+
+	rollups := []model.SyncRollupRecord{
+		{
+			HourBucket:   "2026-12-01 08",
+			DeviceID:     "peer-a",
+			Source:       "Antigravity",
+			Model:        "gemini-4-neon",
+			Project:      "beta",
+			Events:       3,
+			InputTokens:  3000,
+			OutputTokens: 300,
+			CostUSD:      4.5,
+			UpdatedAt:    base,
+		},
+	}
+	variants := []model.SyncVariantRollupRecord{
+		{
+			HourBucket:   "2026-12-01 08",
+			DeviceID:     "peer-a",
+			Source:       "Antigravity",
+			Model:        "gemini-4-neon",
+			RawModel:     "gemini-4-neon-a",
+			ModelEnum:    "MODEL_PLACEHOLDER_M535",
+			Events:       3,
+			InputTokens:  3000,
+			OutputTokens: 300,
+			CostUSD:      4.5,
+			LastSeen:     "2026-12-01T08:59:00Z",
+			UpdatedAt:    base,
+		},
+	}
+	if err := database.UpsertSyncRollupsBatch(rollups, variants); err != nil {
+		t.Fatalf("UpsertSyncRollupsBatch: %v", err)
+	}
+
+	cost, in, _, _, out, err := database.QueryPeriodStatsAll("peer-a", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in != 4300 || out != 430 || cost < 7.99 || cost > 8.01 {
+		t.Fatalf("unexpected totals after batch upsert: cost=%f in=%d out=%d", cost, in, out)
+	}
+	gotVariants, err := database.QueryModelVariantsSince(time.Time{}, "peer-a", "Antigravity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vs := gotVariants[db.ModelVariantKey{Source: "Antigravity", Model: "gemini-4-neon"}]
+	if len(vs) != 1 || vs[0].RawModel != "gemini-4-neon-a" {
+		t.Fatalf("unexpected synced variants: %+v", gotVariants)
+	}
+}

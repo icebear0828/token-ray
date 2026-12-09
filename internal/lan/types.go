@@ -21,8 +21,12 @@ type PeerInfo struct {
 }
 
 type syncCursor struct {
-	updatedAt time.Time
-	afterID   int64
+	updatedAt        time.Time
+	afterID          int64
+	rollupUpdatedAt  time.Time
+	rollupAfterID    int64
+	variantUpdatedAt time.Time
+	variantAfterID   int64
 }
 
 // LAN manages LAN-based device discovery and usage broadcasting.

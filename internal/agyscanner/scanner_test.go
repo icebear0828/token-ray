@@ -17,7 +17,6 @@ import (
 	"ai-flight-dashboard/internal/db"
 	"ai-flight-dashboard/internal/model"
 	"ai-flight-dashboard/internal/source"
-	"ai-flight-dashboard/internal/testutil"
 	"ai-flight-dashboard/internal/watcher"
 )
 
@@ -147,7 +146,7 @@ func TestScanIncrementalOffset(t *testing.T) {
 	defer srv.Close()
 
 	port := portFromURL(t, srv.URL)
-	database, calc := testutil.NewTestDBAndCalc(t)
+	database, calc := newInMemoryDBAndCalc(t)
 	sink, ch := newTestSink(t, database, calc, "test-device")
 	s := &Scanner{
 		sink:     sink,
@@ -249,9 +248,13 @@ func TestParseTimestamp(t *testing.T) {
 func TestNormalizeResponseModel(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"gemini-3-flash-a", "gemini-3-flash"},
+		{"gemini-3.8-flash-n", "gemini-3.8-flash"},
 		{"gemini-3.1-pro-high", "gemini-3.1-pro"},
 		{"gemini-3-flash-c", "gemini-3-flash"},
+		{"gemini-4-neon-xhigh", "gemini-4-neon"},
 		{"claude-opus-4-6-thinking", "claude-opus-4-6"},
+		{"claude-opus-5-5-high", "claude-opus-5-5"},
+		{"claude-sonnet-5-5-medium", "claude-sonnet-5-5"},
 		{"claude-sonnet-4-6", "claude-sonnet-4-6"},
 		{"gemini-3.5-flash-extra-low", "gemini-3.5-flash"},
 		{"gemini-default", ""},
@@ -279,9 +282,14 @@ func TestNormalizeDisplayName(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"Gemini 3.5 Flash (Low)", "gemini-3.5-flash"},
 		{"Gemini 3.5 Flash (Medium)", "gemini-3.5-flash"},
+		{"Gemini 3.8 Flash (Medium)", "gemini-3.8-flash"},
+		{"Gemini 4 Neon (XHigh)", "gemini-4-neon"},
+		{"Gemini 4 Hydrogen (Orchestrator)", "gemini-4-hydrogen"},
+		{"Orchestrator (Neon)", "orchestrator"},
 		{"Gemini 3.1 Pro (High)", "gemini-3.1-pro"},
 		{"Claude Sonnet 4.6 (Thinking)", "claude-sonnet-4-6"},
 		{"Claude Opus 4.6 (Thinking)", "claude-opus-4-6"},
+		{"Claude Opus 5.5 (High)", "claude-opus-5-5"},
 		{"GPT-OSS 120B (Medium)", "gpt-oss-120b"},
 		{"", ""},
 	}
@@ -317,7 +325,7 @@ func TestClientCsrfHeader(t *testing.T) {
 }
 
 func TestScanTranscripts(t *testing.T) {
-	database, calc := testutil.NewTestDBAndCalc(t)
+	database, calc := newInMemoryDBAndCalc(t)
 	dir := t.TempDir()
 
 	brainDir := filepath.Join(dir, "brain")
@@ -437,8 +445,10 @@ func (s *spyInnerTxSink) Emit(u model.TokenUsage, filePath string) error {
 	s.parent.txEmitCalls++
 	return s.inner.Emit(u, filePath)
 }
-func (s *spyInnerTxSink) Offset(key string) (int64, error)         { return s.inner.Offset(key) }
-func (s *spyInnerTxSink) SetOffset(key string, offset int64) error { return s.inner.SetOffset(key, offset) }
+func (s *spyInnerTxSink) Offset(key string) (int64, error) { return s.inner.Offset(key) }
+func (s *spyInnerTxSink) SetOffset(key string, offset int64) error {
+	return s.inner.SetOffset(key, offset)
+}
 func (s *spyInnerTxSink) Supersede(src, filePath, deviceID, uuidPrefix string) (int64, error) {
 	return s.inner.Supersede(src, filePath, deviceID, uuidPrefix)
 }
@@ -477,7 +487,7 @@ func TestScanSkipsUnchangedStepCount(t *testing.T) {
 	defer srv.Close()
 
 	port := portFromURL(t, srv.URL)
-	database, calc := testutil.NewTestDBAndCalc(t)
+	database, calc := newInMemoryDBAndCalc(t)
 	sink, _ := newTestSink(t, database, calc, "test-device")
 	s := &Scanner{
 		sink:     sink,
@@ -560,7 +570,7 @@ func TestScanHandlesZeroStepCountWithFullIntervalThrottle(t *testing.T) {
 	defer srv.Close()
 
 	port := portFromURL(t, srv.URL)
-	database, calc := testutil.NewTestDBAndCalc(t)
+	database, calc := newInMemoryDBAndCalc(t)
 	sink, _ := newTestSink(t, database, calc, "test-device")
 	s := &Scanner{
 		sink:         sink,
@@ -626,7 +636,7 @@ func TestScanTrajectoryPreloadsOffsetsAndBatchesRunInTx(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	database, calc := testutil.NewTestDBAndCalc(t)
+	database, calc := newInMemoryDBAndCalc(t)
 	dbSink := source.NewDBSink(database, calc, "test-device", nil)
 	spy := &spyTxSink{inner: dbSink}
 
@@ -637,9 +647,9 @@ func TestScanTrajectoryPreloadsOffsetsAndBatchesRunInTx(t *testing.T) {
 	}
 
 	// Tick 1: preloads offsets once, wraps all 3 emits + SetOffset in 1 RunInTx.
-	n, err := s.Scan()
+	n, err := s.ScanWithPort(port)
 	if err != nil {
-		t.Fatalf("tick 1 Scan: %v", err)
+		t.Fatalf("tick 1 ScanWithPort: %v", err)
 	}
 	if n != 3 {
 		t.Fatalf("tick 1: want 3 records, got %d", n)
@@ -656,9 +666,9 @@ func TestScanTrajectoryPreloadsOffsetsAndBatchesRunInTx(t *testing.T) {
 	}
 
 	// Tick 2: unchanged StepCount -> 0 new GetCascadeTrajectory calls, 0 new RunInTx calls.
-	n, err = s.Scan()
+	n, err = s.ScanWithPort(port)
 	if err != nil {
-		t.Fatalf("tick 2 Scan: %v", err)
+		t.Fatalf("tick 2 ScanWithPort: %v", err)
 	}
 	if n != 0 {
 		t.Fatalf("tick 2: want 0 new records, got %d", n)
@@ -672,7 +682,7 @@ func TestScanTrajectoryPreloadsOffsetsAndBatchesRunInTx(t *testing.T) {
 }
 
 func TestScanTranscriptsBatchesRunInTx(t *testing.T) {
-	database, calc := testutil.NewTestDBAndCalc(t)
+	database, calc := newInMemoryDBAndCalc(t)
 	dir := t.TempDir()
 
 	brainDir := filepath.Join(dir, "brain")
