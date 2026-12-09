@@ -47,12 +47,16 @@ func (d *DB) QueryDeviceSummaries() ([]model.DeviceSummary, error) {
 			FROM usage_source_totals
 			GROUP BY device_id
 		),
-		cold_bounds AS (
-			SELECT device_id,
-				MIN(hour_bucket) AS min_hour,
-				MAX(hour_bucket) AS max_hour
-			FROM usage_hourly_rollups
-			WHERE ` + activeUsagePredicate + `
+		hot_first AS (
+			SELECT device_id, log_timestamp AS first_seen, MIN(julianday(log_timestamp))
+			FROM usage_records
+			WHERE ` + activeUsagePredicate + ` AND julianday(log_timestamp) IS NOT NULL
+			GROUP BY device_id
+		),
+		hot_last AS (
+			SELECT device_id, log_timestamp AS last_seen, MAX(julianday(log_timestamp))
+			FROM usage_records
+			WHERE ` + activeUsagePredicate + ` AND julianday(log_timestamp) IS NOT NULL
 			GROUP BY device_id
 		)
 		SELECT device_ids.device_id,
@@ -63,21 +67,20 @@ func (d *DB) QueryDeviceSummaries() ([]model.DeviceSummary, error) {
 			COALESCE(agg.cache_creation_tokens, 0),
 			COALESCE(agg.output_tokens, 0),
 			COALESCE(agg.total_cost, 0),
+			hot_first.first_seen,
+			hot_last.last_seen,
 			(
-				SELECT log_timestamp FROM usage_records
-				WHERE ` + activeUsagePredicate + ` AND device_id = device_ids.device_id AND julianday(log_timestamp) IS NOT NULL
-				ORDER BY julianday(log_timestamp) ASC LIMIT 1
-			) AS hot_first_seen,
+				SELECT MIN(hour_bucket) FROM usage_hourly_rollups
+				WHERE ` + activeUsagePredicate + ` AND device_id = device_ids.device_id
+			) AS min_hour,
 			(
-				SELECT log_timestamp FROM usage_records
-				WHERE ` + activeUsagePredicate + ` AND device_id = device_ids.device_id AND julianday(log_timestamp) IS NOT NULL
-				ORDER BY julianday(log_timestamp) DESC LIMIT 1
-			) AS hot_last_seen,
-			cold_bounds.min_hour,
-			cold_bounds.max_hour
+				SELECT MAX(hour_bucket) FROM usage_hourly_rollups
+				WHERE ` + activeUsagePredicate + ` AND device_id = device_ids.device_id
+			) AS max_hour
 		FROM device_ids
 		LEFT JOIN agg ON agg.device_id = device_ids.device_id
-		LEFT JOIN cold_bounds ON cold_bounds.device_id = device_ids.device_id
+		LEFT JOIN hot_first ON hot_first.device_id = device_ids.device_id
+		LEFT JOIN hot_last ON hot_last.device_id = device_ids.device_id
 		LEFT JOIN device_aliases ON device_aliases.device_id = device_ids.device_id
 		ORDER BY COALESCE(agg.total_cost, 0) DESC, device_ids.device_id
 	`

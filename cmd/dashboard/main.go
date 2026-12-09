@@ -241,7 +241,7 @@ func main() {
 		return
 	}
 
-	statsCache := dashboard.NewStatsCache(10 * time.Second)
+	statsCache := dashboard.NewStatsCache(30 * time.Second)
 	var bgWG sync.WaitGroup
 	defer func() {
 		cancel()
@@ -308,8 +308,14 @@ func main() {
 		default:
 		}
 	})
-	sink.SetOnBatchCommit(func(int) {
-		statsCache.Clear()
+	sink.SetOnUsageCommit(func(devID string, affectedSources []string) {
+		if len(affectedSources) == 0 {
+			statsCache.InvalidateUsage(devID, "")
+			return
+		}
+		for _, src := range affectedSources {
+			statsCache.InvalidateUsage(devID, src)
+		}
 	})
 	pluginController := plugin.NewController(pluginManager, registry, w, sink)
 
@@ -437,7 +443,7 @@ func main() {
 							log.Printf("Failed to insert usage for device %s: %v", effectiveDevice, err)
 							continue
 						}
-						statsCache.Clear()
+						statsCache.InvalidateUsage(effectiveDevice, u.Source)
 					}
 					var activeLAN *lan.LAN
 					if lanController != nil {

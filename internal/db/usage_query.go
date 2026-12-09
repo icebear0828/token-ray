@@ -659,78 +659,93 @@ func hourlyRollupBucketExpression(granularity string) string {
 // calendar heatmap. A zero startInclusive means no lower bound (used by ALL).
 func (d *DB) QueryCalendarHeatmapBuckets(startInclusive time.Time, endExclusive time.Time, deviceID string, source string) ([]model.CalendarHeatmapBucket, error) {
 	if isHourAligned(endExclusive) && (startInclusive.IsZero() || isHourAligned(startInclusive)) {
-		query := `SELECT substr(hour_bucket, 1, 10) AS d, COALESCE(SUM(input_tokens + output_tokens), 0), COALESCE(SUM(cost_usd), 0), COALESCE(SUM(events), 0)
-			FROM usage_hourly_totals
-			WHERE hour_bucket < ?`
-		args := []interface{}{formatHourBucket(endExclusive)}
-		if !startInclusive.IsZero() {
-			query += " AND hour_bucket >= ?"
-			args = append(args, formatHourBucket(startInclusive))
-		}
-		if deviceID != "" && deviceID != "all" {
-			query += " AND device_id = ?"
-			args = append(args, deviceID)
-		}
-		if source != "" {
-			query += " AND source = ?"
-			args = append(args, source)
-		}
-		query += " GROUP BY d ORDER BY d"
+		return d.queryCalendarHeatmapHourlyTotals(startInclusive, endExclusive, deviceID, source)
+	}
 
-		rows, err := d.readConn.Query(query, args...)
+	// Non-hour-aligned window (such as 1h/24h rolling views): split into an
+	// aligned middle range served from usage_hourly_totals plus at most two
+	// narrow partial-hour edge slices served via idx_usage_hot_log_jd.
+	endUTC := endExclusive.UTC()
+	var fullStart time.Time
+	hasLeading := false
+	if !startInclusive.IsZero() {
+		startUTC := startInclusive.UTC()
+		if isHourAligned(startUTC) {
+			fullStart = startUTC
+		} else {
+			hasLeading = true
+			fullStart = startUTC.Truncate(time.Hour).Add(time.Hour)
+		}
+	}
+	fullEnd := endUTC.Truncate(time.Hour)
+	hasTrailing := !isHourAligned(endUTC)
+
+	// Single-hour or overlapping-edge window: query directly (bounded by <=2h).
+	if !startInclusive.IsZero() && !fullStart.Before(fullEnd) {
+		return d.queryCalendarHeatmapSlice(startInclusive.UTC(), endUTC, deviceID, source, true)
+	}
+
+	byDate := make(map[string]model.CalendarHeatmapBucket, 8)
+	mergeBuckets := func(items []model.CalendarHeatmapBucket) {
+		for _, item := range items {
+			cur := byDate[item.Date]
+			cur.Date = item.Date
+			cur.Tokens += item.Tokens
+			cur.Cost += item.Cost
+			cur.Events += item.Events
+			byDate[item.Date] = cur
+		}
+	}
+
+	mid, err := d.queryCalendarHeatmapHourlyTotals(fullStart, fullEnd, deviceID, source)
+	if err != nil {
+		return nil, err
+	}
+	mergeBuckets(mid)
+
+	if hasLeading {
+		lead, err := d.queryCalendarHeatmapSlice(startInclusive.UTC(), fullStart, deviceID, source, true)
 		if err != nil {
 			return nil, err
 		}
-		defer rows.Close()
-
-		buckets := make([]model.CalendarHeatmapBucket, 0, 32)
-		for rows.Next() {
-			var bucket model.CalendarHeatmapBucket
-			if err := rows.Scan(&bucket.Date, &bucket.Tokens, &bucket.Cost, &bucket.Events); err != nil {
-				return nil, err
-			}
-			buckets = append(buckets, bucket)
+		mergeBuckets(lead)
+	}
+	if hasTrailing {
+		trail, err := d.queryCalendarHeatmapSlice(fullEnd, endUTC, deviceID, source, true)
+		if err != nil {
+			return nil, err
 		}
-		return buckets, rows.Err()
+		mergeBuckets(trail)
 	}
 
-	hotQuery := `SELECT date(log_timestamp) AS d, input_tokens + output_tokens AS tokens, cost_usd, 1 AS events
-		FROM usage_records
-		WHERE ` + activeUsagePredicate + ` AND julianday(log_timestamp) < julianday(?)`
-	args := []interface{}{formatLogTimestamp(endExclusive)}
+	buckets := make([]model.CalendarHeatmapBucket, 0, len(byDate))
+	for _, b := range byDate {
+		buckets = append(buckets, b)
+	}
+	slices.SortFunc(buckets, func(a, b model.CalendarHeatmapBucket) int {
+		return strings.Compare(a.Date, b.Date)
+	})
+	return buckets, nil
+}
+
+func (d *DB) queryCalendarHeatmapHourlyTotals(startInclusive time.Time, endExclusive time.Time, deviceID string, source string) ([]model.CalendarHeatmapBucket, error) {
+	query := `SELECT substr(hour_bucket, 1, 10) AS d, COALESCE(SUM(input_tokens + output_tokens), 0), COALESCE(SUM(cost_usd), 0), COALESCE(SUM(events), 0)
+		FROM usage_hourly_totals
+		WHERE hour_bucket < ?`
+	args := []interface{}{formatHourBucket(endExclusive)}
 	if !startInclusive.IsZero() {
-		hotQuery += " AND julianday(log_timestamp) >= julianday(?)"
-		args = append(args, formatLogTimestamp(startInclusive))
+		query += " AND hour_bucket >= ?"
+		args = append(args, formatHourBucket(startInclusive))
 	}
 	if deviceID != "" && deviceID != "all" {
-		hotQuery += " AND device_id = ?"
+		query += " AND device_id = ?"
 		args = append(args, deviceID)
 	}
 	if source != "" {
-		hotQuery += " AND source = ?"
+		query += " AND source = ?"
 		args = append(args, source)
 	}
-
-	coldQuery := `SELECT substr(hour_bucket, 1, 10) AS d, input_tokens + output_tokens AS tokens, cost_usd, events
-		FROM usage_hourly_rollups
-		WHERE ` + activeUsagePredicate + ` AND hour_bucket < ?`
-	args = append(args, coldEndBucketExclusive(endExclusive))
-	if !startInclusive.IsZero() {
-		coldQuery += " AND hour_bucket >= ?"
-		args = append(args, formatHourBucket(startInclusive.UTC().Truncate(time.Hour)))
-	}
-	if deviceID != "" && deviceID != "all" {
-		coldQuery += " AND device_id = ?"
-		args = append(args, deviceID)
-	}
-	if source != "" {
-		coldQuery += " AND source = ?"
-		args = append(args, source)
-	}
-
-	query := `SELECT d, COALESCE(SUM(tokens), 0), COALESCE(SUM(cost_usd), 0), COALESCE(SUM(events), 0)
-		FROM (` + hotQuery + ` UNION ALL ` + coldQuery + `)
-		GROUP BY d ORDER BY d`
+	query += " GROUP BY d ORDER BY d"
 
 	rows, err := d.readConn.Query(query, args...)
 	if err != nil {
@@ -739,6 +754,61 @@ func (d *DB) QueryCalendarHeatmapBuckets(startInclusive time.Time, endExclusive 
 	defer rows.Close()
 
 	buckets := make([]model.CalendarHeatmapBucket, 0, 32)
+	for rows.Next() {
+		var bucket model.CalendarHeatmapBucket
+		if err := rows.Scan(&bucket.Date, &bucket.Tokens, &bucket.Cost, &bucket.Events); err != nil {
+			return nil, err
+		}
+		buckets = append(buckets, bucket)
+	}
+	return buckets, rows.Err()
+}
+
+func (d *DB) queryCalendarHeatmapSlice(startInclusive time.Time, endExclusive time.Time, deviceID string, source string, includeCold bool) ([]model.CalendarHeatmapBucket, error) {
+	hotQuery := `SELECT date(log_timestamp) AS d, COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens, COALESCE(SUM(cost_usd), 0) AS cost_usd, COUNT(*) AS events
+		FROM usage_records
+		WHERE ` + activeUsagePredicate + ` AND julianday(log_timestamp) >= julianday(?) AND julianday(log_timestamp) < julianday(?)`
+	args := []interface{}{formatLogTimestamp(startInclusive), formatLogTimestamp(endExclusive)}
+	if deviceID != "" && deviceID != "all" {
+		hotQuery += " AND device_id = ?"
+		args = append(args, deviceID)
+	}
+	if source != "" {
+		hotQuery += " AND source = ?"
+		args = append(args, source)
+	}
+	hotQuery += " GROUP BY d"
+
+	query := hotQuery
+	if includeCold {
+		coldQuery := `SELECT substr(hour_bucket, 1, 10) AS d, COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens, COALESCE(SUM(cost_usd), 0) AS cost_usd, COALESCE(SUM(events), 0) AS events
+			FROM usage_hourly_rollups
+			WHERE ` + activeUsagePredicate + ` AND hour_bucket >= ? AND hour_bucket < ?`
+		args = append(args, formatHourBucket(startInclusive.UTC().Truncate(time.Hour)), coldEndBucketExclusive(endExclusive))
+		if deviceID != "" && deviceID != "all" {
+			coldQuery += " AND device_id = ?"
+			args = append(args, deviceID)
+		}
+		if source != "" {
+			coldQuery += " AND source = ?"
+			args = append(args, source)
+		}
+		coldQuery += " GROUP BY d"
+
+		query = `SELECT d, COALESCE(SUM(tokens), 0), COALESCE(SUM(cost_usd), 0), COALESCE(SUM(events), 0)
+			FROM (` + hotQuery + ` UNION ALL ` + coldQuery + `)
+			GROUP BY d ORDER BY d`
+	} else {
+		query += " ORDER BY d"
+	}
+
+	rows, err := d.readConn.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	buckets := make([]model.CalendarHeatmapBucket, 0, 4)
 	for rows.Next() {
 		var bucket model.CalendarHeatmapBucket
 		if err := rows.Scan(&bucket.Date, &bucket.Tokens, &bucket.Cost, &bucket.Events); err != nil {
@@ -856,11 +926,16 @@ func (d *DB) QueryUsageByFileUUIDs(filePath string, deviceID string) (map[string
 
 func buildQueryStatsSinceSQL(since time.Time, deviceID string, source string) (string, []interface{}) {
 	hot := `
-		SELECT source, model, 1 AS events,
-			input_tokens, cached_tokens, cache_creation_tokens, output_tokens,
-			timed_output_tokens, duration_ms,
-			CASE WHEN duration_ms > 0 THEN 1 ELSE 0 END AS timed_events,
-			cost_usd
+		SELECT source, model,
+			COUNT(*) AS events,
+			COALESCE(SUM(input_tokens), 0) AS input_tokens,
+			COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+			COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+			COALESCE(SUM(output_tokens), 0) AS output_tokens,
+			COALESCE(SUM(timed_output_tokens), 0) AS timed_output_tokens,
+			COALESCE(SUM(duration_ms), 0) AS duration_ms,
+			COALESCE(SUM(CASE WHEN duration_ms > 0 THEN 1 ELSE 0 END), 0) AS timed_events,
+			COALESCE(SUM(cost_usd), 0) AS cost_usd
 		FROM usage_records
 		WHERE ` + activeUsagePredicate
 	var args []interface{}
@@ -876,12 +951,19 @@ func buildQueryStatsSinceSQL(since time.Time, deviceID string, source string) (s
 		hot += " AND source = ?"
 		args = append(args, source)
 	}
+	hot += " GROUP BY +source, +model"
 
 	cold := `
-		SELECT source, model, events,
-			input_tokens, cached_tokens, cache_creation_tokens, output_tokens,
-			timed_output_tokens, duration_ms, timed_events,
-			cost_usd
+		SELECT source, model,
+			COALESCE(SUM(events), 0) AS events,
+			COALESCE(SUM(input_tokens), 0) AS input_tokens,
+			COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+			COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+			COALESCE(SUM(output_tokens), 0) AS output_tokens,
+			COALESCE(SUM(timed_output_tokens), 0) AS timed_output_tokens,
+			COALESCE(SUM(duration_ms), 0) AS duration_ms,
+			COALESCE(SUM(timed_events), 0) AS timed_events,
+			COALESCE(SUM(cost_usd), 0) AS cost_usd
 		FROM usage_hourly_rollups
 		WHERE ` + activeUsagePredicate
 	if !since.IsZero() {
@@ -896,6 +978,7 @@ func buildQueryStatsSinceSQL(since time.Time, deviceID string, source string) (s
 		cold += " AND source = ?"
 		args = append(args, source)
 	}
+	cold += " GROUP BY +source, +model"
 
 	query := `
 		SELECT source, model,
@@ -952,8 +1035,13 @@ func (d *DB) QueryModelVariantsSince(since time.Time, deviceID string, source st
 
 	hot := `
 		SELECT source, model, TRIM(raw_model) AS raw_model, TRIM(COALESCE(model_enum, '')) AS model_enum,
-			1 AS events, input_tokens, cached_tokens, cache_creation_tokens, output_tokens,
-			cost_usd, COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', log_timestamp), '') AS last_seen
+			COUNT(*) AS events,
+			COALESCE(SUM(input_tokens), 0) AS input_tokens,
+			COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+			COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+			COALESCE(SUM(output_tokens), 0) AS output_tokens,
+			COALESCE(SUM(cost_usd), 0) AS cost_usd,
+			COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', MAX(log_timestamp)), '') AS last_seen
 		FROM usage_records
 		WHERE ` + activeUsagePredicate + `
 			AND source = '` + antigravitySourceName + `'
@@ -967,11 +1055,17 @@ func (d *DB) QueryModelVariantsSince(since time.Time, deviceID string, source st
 		hot += " AND device_id = ?"
 		args = append(args, deviceID)
 	}
+	hot += " GROUP BY +source, +model, TRIM(raw_model), TRIM(COALESCE(model_enum, ''))"
 
 	cold := `
 		SELECT source, model, TRIM(raw_model) AS raw_model, TRIM(COALESCE(model_enum, '')) AS model_enum,
-			events, input_tokens, cached_tokens, cache_creation_tokens, output_tokens,
-			cost_usd, COALESCE(last_seen, '') AS last_seen
+			COALESCE(SUM(events), 0) AS events,
+			COALESCE(SUM(input_tokens), 0) AS input_tokens,
+			COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+			COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+			COALESCE(SUM(output_tokens), 0) AS output_tokens,
+			COALESCE(SUM(cost_usd), 0) AS cost_usd,
+			COALESCE(MAX(last_seen), '') AS last_seen
 		FROM usage_model_variants
 		WHERE ` + activeUsagePredicate + `
 			AND source = '` + antigravitySourceName + `'
@@ -984,6 +1078,7 @@ func (d *DB) QueryModelVariantsSince(since time.Time, deviceID string, source st
 		cold += " AND device_id = ?"
 		args = append(args, deviceID)
 	}
+	cold += " GROUP BY +source, +model, TRIM(raw_model), TRIM(COALESCE(model_enum, ''))"
 
 	query := `
 		SELECT source, model, raw_model,
@@ -1028,11 +1123,16 @@ func (d *DB) QueryModelVariantsSince(since time.Time, deviceID string, source st
 // merging hot usage_records and cold usage_hourly_rollups.
 func (d *DB) QueryProjectStatsSince(since time.Time, deviceID string, source string) ([]model.ProjectStat, error) {
 	hot := `
-		SELECT COALESCE(project, 'Default') AS project, 1 AS events,
-			input_tokens, cached_tokens, cache_creation_tokens, output_tokens,
-			timed_output_tokens, duration_ms,
-			CASE WHEN duration_ms > 0 THEN 1 ELSE 0 END AS timed_events,
-			cost_usd
+		SELECT COALESCE(project, 'Default') AS project,
+			COUNT(*) AS events,
+			COALESCE(SUM(input_tokens), 0) AS input_tokens,
+			COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+			COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+			COALESCE(SUM(output_tokens), 0) AS output_tokens,
+			COALESCE(SUM(timed_output_tokens), 0) AS timed_output_tokens,
+			COALESCE(SUM(duration_ms), 0) AS duration_ms,
+			COALESCE(SUM(CASE WHEN duration_ms > 0 THEN 1 ELSE 0 END), 0) AS timed_events,
+			COALESCE(SUM(cost_usd), 0) AS cost_usd
 		FROM usage_records
 		WHERE ` + activeUsagePredicate
 	var args []interface{}
@@ -1048,12 +1148,19 @@ func (d *DB) QueryProjectStatsSince(since time.Time, deviceID string, source str
 		hot += " AND source = ?"
 		args = append(args, source)
 	}
+	hot += " GROUP BY +COALESCE(project, 'Default')"
 
 	cold := `
-		SELECT COALESCE(project, 'Default') AS project, events,
-			input_tokens, cached_tokens, cache_creation_tokens, output_tokens,
-			timed_output_tokens, duration_ms, timed_events,
-			cost_usd
+		SELECT COALESCE(project, 'Default') AS project,
+			COALESCE(SUM(events), 0) AS events,
+			COALESCE(SUM(input_tokens), 0) AS input_tokens,
+			COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+			COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+			COALESCE(SUM(output_tokens), 0) AS output_tokens,
+			COALESCE(SUM(timed_output_tokens), 0) AS timed_output_tokens,
+			COALESCE(SUM(duration_ms), 0) AS duration_ms,
+			COALESCE(SUM(timed_events), 0) AS timed_events,
+			COALESCE(SUM(cost_usd), 0) AS cost_usd
 		FROM usage_hourly_rollups
 		WHERE ` + activeUsagePredicate
 	if !since.IsZero() {
@@ -1068,6 +1175,7 @@ func (d *DB) QueryProjectStatsSince(since time.Time, deviceID string, source str
 		cold += " AND source = ?"
 		args = append(args, source)
 	}
+	cold += " GROUP BY +COALESCE(project, 'Default')"
 
 	query := `
 		SELECT project,

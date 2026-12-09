@@ -35,7 +35,7 @@ func handleTrack(w http.ResponseWriter, r *http.Request, database *db.DB, calc *
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
-	statsCache.Clear()
+	statsCache.InvalidateUsage(payload.DeviceID, payload.Usage.Source)
 	w.WriteHeader(http.StatusCreated)
 }
 

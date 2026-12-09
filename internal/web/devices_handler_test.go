@@ -99,3 +99,44 @@ func TestDeviceAliasAPIDeletesAlias(t *testing.T) {
 		t.Fatalf("expected alias to be deleted, got %+v", aliases)
 	}
 }
+
+func TestDevicesAPISupportsETag304AndPrecompressedGzip(t *testing.T) {
+	database, calc := testutil.NewTestDBAndCalc(t)
+	defer database.Close()
+
+	if err := database.InsertUsageWithTime(
+		model.TokenUsage{Source: "Claude Code", Model: "m1", InputTokens: 100, OutputTokens: 50, UUID: "etag-dev-1"},
+		1.00, time.Now().UTC(), "/a.jsonl", "mac-1",
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := web.NewHandler(database, calc, nil, nil, "", emptyFS)
+
+	req1 := httptest.NewRequest(http.MethodGet, "/api/devices", nil)
+	req1.Header.Set("Accept-Encoding", "gzip")
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec1.Code)
+	}
+	if rec1.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected gzip Content-Encoding, got %q", rec1.Header().Get("Content-Encoding"))
+	}
+	etag := rec1.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("expected ETag header on /api/devices")
+	}
+
+	req2 := httptest.NewRequest(http.MethodGet, "/api/devices", nil)
+	req2.Header.Set("If-None-Match", etag)
+	req2.Header.Set("Accept-Encoding", "gzip")
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 on matching If-None-Match, got %d", rec2.Code)
+	}
+	if rec2.Body.Len() != 0 {
+		t.Fatalf("expected empty body on 304, got %d bytes", rec2.Body.Len())
+	}
+}

@@ -1,14 +1,42 @@
 package dashboard
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
+	"strings"
 	"sync"
 	"time"
 
 	"ai-flight-dashboard/internal/model"
 )
+
+var cacheGzipPool = sync.Pool{
+	New: func() any {
+		gw, _ := gzip.NewWriterLevel(io.Discard, gzip.DefaultCompression)
+		return gw
+	},
+}
+
+func compressGzipBytes(raw []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	gw := cacheGzipPool.Get().(*gzip.Writer)
+	gw.Reset(&buf)
+	_, werr := gw.Write(raw)
+	cerr := gw.Close()
+	gw.Reset(io.Discard)
+	cacheGzipPool.Put(gw)
+	if werr != nil {
+		return nil, werr
+	}
+	if cerr != nil {
+		return nil, cerr
+	}
+	return buf.Bytes(), nil
+}
 
 type StatsCacheKey struct {
 	DeviceID string
@@ -53,22 +81,41 @@ type devicesCacheFlight struct {
 	err     error
 }
 
+type deviceSummariesCacheEntry struct {
+	valid     bool
+	jsonBytes []byte
+	gzipBytes []byte
+	etag      string
+	expiresAt time.Time
+}
+
+type deviceSummariesCacheFlight struct {
+	done      chan struct{}
+	gen       uint64
+	jsonBytes []byte
+	etag      string
+	err       error
+}
+
 type StatsCache struct {
-	ttl           time.Duration
-	now           func() time.Time
-	mu            sync.Mutex
-	generation    uint64
-	entries       map[StatsCacheKey]statsCacheEntry
-	flights       map[StatsCacheKey]*statsCacheFlight
-	sharedEntries map[sharedStatsKey]sharedStatsEntry
-	sharedFlights map[sharedStatsKey]*sharedStatsFlight
-	devicesEntry  devicesCacheEntry
-	devicesFlight *devicesCacheFlight
+	ttl                   time.Duration
+	now                   func() time.Time
+	mu                    sync.Mutex
+	generation            uint64
+	entries               map[StatsCacheKey]statsCacheEntry
+	flights               map[StatsCacheKey]*statsCacheFlight
+	sharedEntries         map[sharedStatsKey]sharedStatsEntry
+	sharedFlights         map[sharedStatsKey]*sharedStatsFlight
+	devicesEntry          devicesCacheEntry
+	devicesFlight         *devicesCacheFlight
+	deviceSummariesEntry  deviceSummariesCacheEntry
+	deviceSummariesFlight *deviceSummariesCacheFlight
 }
 
 type statsCacheEntry struct {
 	stats     *model.StatsResponse
 	jsonBytes []byte
+	gzipBytes []byte
 	etag      string
 	expiresAt time.Time
 }
@@ -193,24 +240,22 @@ func (c *StatsCache) GetJSON(key StatsCacheKey, build func() (*model.StatsRespon
 	c.mu.Unlock()
 
 	stats, err := build()
-	var cloned *model.StatsResponse
 	var raw []byte
 	var etag string
 	if err == nil {
-		cloned = cloneStatsResponse(stats)
-		raw, etag, err = marshalStatsJSON(cloned)
+		raw, etag, err = marshalStatsJSON(stats)
 	}
 
 	c.mu.Lock()
 	if err == nil && c.generation == flight.gen {
 		c.entries[key] = statsCacheEntry{
-			stats:     cloneStatsResponse(cloned),
+			stats:     stats,
 			jsonBytes: raw,
 			etag:      etag,
 			expiresAt: c.now().Add(c.ttl),
 		}
 	}
-	flight.stats = cloned
+	flight.stats = stats
 	flight.jsonBytes = raw
 	flight.etag = etag
 	flight.err = err
@@ -222,6 +267,125 @@ func (c *StatsCache) GetJSON(key StatsCacheKey, build func() (*model.StatsRespon
 		return nil, "", err
 	}
 	return raw, etag, nil
+}
+
+// GetGzipJSON returns cached pre-compressed gzip bytes for key matching etag,
+// compressing raw once and storing it on the cache entry for subsequent gzip
+// requests. Callers must not modify the returned byte slice.
+func (c *StatsCache) GetGzipJSON(key StatsCacheKey, raw []byte, etag string) ([]byte, error) {
+	if c == nil || c.ttl <= 0 {
+		return compressGzipBytes(raw)
+	}
+
+	c.mu.Lock()
+	if entry, ok := c.entries[key]; ok && entry.etag == etag && len(entry.gzipBytes) > 0 {
+		gz := entry.gzipBytes
+		c.mu.Unlock()
+		return gz, nil
+	}
+	gen := c.generation
+	c.mu.Unlock()
+
+	gz, err := compressGzipBytes(raw)
+	if err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	if c.generation == gen {
+		if entry, ok := c.entries[key]; ok && entry.etag == etag && len(entry.gzipBytes) == 0 {
+			entry.gzipBytes = gz
+			c.entries[key] = entry
+		}
+	}
+	c.mu.Unlock()
+	return gz, nil
+}
+
+// GetDeviceSummariesJSON returns cached immutable JSON bytes and a strong ETag
+// for /api/devices, coalescing concurrent misses.
+func (c *StatsCache) GetDeviceSummariesJSON(build func() ([]model.DeviceSummary, error)) ([]byte, string, error) {
+	if c == nil || c.ttl <= 0 {
+		summaries, err := build()
+		if err != nil {
+			return nil, "", err
+		}
+		return marshalJSONWithETag(summaries)
+	}
+
+	now := c.now()
+	c.mu.Lock()
+	if c.deviceSummariesEntry.valid && now.Before(c.deviceSummariesEntry.expiresAt) {
+		raw, etag := c.deviceSummariesEntry.jsonBytes, c.deviceSummariesEntry.etag
+		c.mu.Unlock()
+		return raw, etag, nil
+	}
+	if flight := c.deviceSummariesFlight; flight != nil {
+		c.mu.Unlock()
+		<-flight.done
+		return flight.jsonBytes, flight.etag, flight.err
+	}
+	flight := &deviceSummariesCacheFlight{done: make(chan struct{}), gen: c.generation}
+	c.deviceSummariesFlight = flight
+	c.mu.Unlock()
+
+	summaries, err := build()
+	var raw []byte
+	var etag string
+	if err == nil {
+		raw, etag, err = marshalJSONWithETag(summaries)
+	}
+
+	c.mu.Lock()
+	if err == nil && c.generation == flight.gen {
+		c.deviceSummariesEntry = deviceSummariesCacheEntry{
+			valid:     true,
+			jsonBytes: raw,
+			etag:      etag,
+			expiresAt: c.now().Add(c.ttl),
+		}
+	}
+	flight.jsonBytes = raw
+	flight.etag = etag
+	flight.err = err
+	if c.deviceSummariesFlight == flight {
+		c.deviceSummariesFlight = nil
+	}
+	close(flight.done)
+	c.mu.Unlock()
+
+	if err != nil {
+		return nil, "", err
+	}
+	return raw, etag, nil
+}
+
+// GetDeviceSummariesGzip returns cached pre-compressed gzip bytes for /api/devices.
+func (c *StatsCache) GetDeviceSummariesGzip(raw []byte, etag string) ([]byte, error) {
+	if c == nil || c.ttl <= 0 {
+		return compressGzipBytes(raw)
+	}
+
+	c.mu.Lock()
+	if c.deviceSummariesEntry.valid && c.deviceSummariesEntry.etag == etag && len(c.deviceSummariesEntry.gzipBytes) > 0 {
+		gz := c.deviceSummariesEntry.gzipBytes
+		c.mu.Unlock()
+		return gz, nil
+	}
+	gen := c.generation
+	c.mu.Unlock()
+
+	gz, err := compressGzipBytes(raw)
+	if err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	if c.generation == gen && c.deviceSummariesEntry.valid && c.deviceSummariesEntry.etag == etag && len(c.deviceSummariesEntry.gzipBytes) == 0 {
+		c.deviceSummariesEntry.gzipBytes = gz
+	}
+	c.mu.Unlock()
+	return gz, nil
 }
 
 func (c *StatsCache) getOrBuildShared(key sharedStatsKey, build func() (sharedStatsValue, error)) (sharedStatsValue, error) {
@@ -310,7 +474,11 @@ func (c *StatsCache) getOrBuildDevices(build func() ([]model.DeviceInfo, error))
 }
 
 func marshalStatsJSON(stats *model.StatsResponse) ([]byte, string, error) {
-	raw, err := json.Marshal(stats)
+	return marshalJSONWithETag(stats)
+}
+
+func marshalJSONWithETag(v any) ([]byte, string, error) {
+	raw, err := json.Marshal(v)
 	if err != nil {
 		return nil, "", err
 	}
@@ -332,6 +500,60 @@ func (c *StatsCache) Clear() {
 	c.entries = make(map[StatsCacheKey]statsCacheEntry)
 	c.sharedEntries = make(map[sharedStatsKey]sharedStatsEntry)
 	c.devicesEntry = devicesCacheEntry{}
+	c.deviceSummariesEntry = deviceSummariesCacheEntry{}
+}
+
+// InvalidateUsage selectively evicts cached stats affected by new usage for
+// deviceID and source while keeping unrelated device/source slices warm.
+// Empty deviceID or source acts as a wildcard for that dimension.
+func (c *StatsCache) InvalidateUsage(deviceID string, source string) {
+	if c == nil {
+		return
+	}
+	deviceID = strings.TrimSpace(deviceID)
+	source = strings.TrimSpace(source)
+	if deviceID == "" && source == "" {
+		c.Clear()
+		return
+	}
+
+	matchesScope := func(entryDev, entrySrc string) bool {
+		devMatch := deviceID == "" || entryDev == "" || entryDev == "all" || entryDev == deviceID
+		srcMatch := source == "" || entrySrc == "" || entrySrc == source
+		return devMatch && srcMatch
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.generation++
+
+	for k := range c.entries {
+		if matchesScope(k.DeviceID, k.Source) {
+			delete(c.entries, k)
+		}
+	}
+	for k := range c.sharedEntries {
+		if matchesScope(k.DeviceID, k.Source) {
+			delete(c.sharedEntries, k)
+		}
+	}
+	c.deviceSummariesEntry = deviceSummariesCacheEntry{}
+
+	// Keep the device list warm if this device is already known.
+	if c.devicesEntry.valid {
+		known := false
+		if deviceID != "" {
+			for _, d := range c.devicesEntry.devices {
+				if d.ID == deviceID {
+					known = true
+					break
+				}
+			}
+		}
+		if !known {
+			c.devicesEntry = devicesCacheEntry{}
+		}
+	}
 }
 
 func cloneSharedStatsValue(val sharedStatsValue) sharedStatsValue {

@@ -209,6 +209,7 @@ func initSchema(conn *sql.DB) error {
 	// Keep minimal indexes on the hot usage_records table + compact indexes on cold rollup tables.
 	for _, stmt := range []string{
 		"CREATE INDEX IF NOT EXISTS idx_usage_log_ts ON usage_records(log_timestamp)",
+		"CREATE INDEX IF NOT EXISTS idx_usage_hot_log_jd ON usage_records(julianday(log_timestamp)) WHERE COALESCE(superseded, 0) = 0",
 		"CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_device_uuid ON usage_records(device_id, uuid) WHERE uuid IS NOT NULL AND uuid != ''",
 		"CREATE INDEX IF NOT EXISTS idx_usage_active_updated_at ON usage_records(julianday(COALESCE(updated_at, timestamp, log_timestamp)))",
 		"CREATE INDEX IF NOT EXISTS idx_usage_hourly_rollups_device_hour ON usage_hourly_rollups(device_id, hour_bucket) WHERE COALESCE(superseded, 0) = 0",

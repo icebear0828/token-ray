@@ -1,7 +1,10 @@
 package dashboard_test
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
+	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -452,6 +455,124 @@ func TestStatsCacheCachesPeriodScopedCalendarHeatmapPerKey(t *testing.T) {
 	}
 	if len(r7dAgain.Charts.CalendarHeatmap) != 7 || r7dAgain.Charts.CalendarHeatmap[0].Date == "MUTATED" {
 		t.Fatalf("expected isolated 7d heatmap cache hit, got %+v", r7dAgain.Charts.CalendarHeatmap[0])
+	}
+}
+
+func TestStatsCachePrecompressedGzipAndSelectiveInvalidation(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	cache := dashboard.NewStatsCacheWithClock(30*time.Second, func() time.Time { return now })
+
+	kAgyLocal := dashboard.StatsCacheKey{DeviceID: "dev1", Source: "Antigravity", Period: "30d", Detail: "summary"}
+	kClaudeLocal := dashboard.StatsCacheKey{DeviceID: "dev1", Source: "Claude Code", Period: "30d", Detail: "summary"}
+	kAgyRemote := dashboard.StatsCacheKey{DeviceID: "dev2", Source: "Antigravity", Period: "30d", Detail: "summary"}
+	kAll := dashboard.StatsCacheKey{DeviceID: "all", Source: "", Period: "30d", Detail: "summary"}
+
+	builds := map[dashboard.StatsCacheKey]int{}
+	makeBuilder := func(k dashboard.StatsCacheKey) func() (*model.StatsResponse, error) {
+		return func() (*model.StatsResponse, error) {
+			builds[k]++
+			return &model.StatsResponse{
+				Periods: []model.PeriodCost{{Label: k.Period, InputTokens: builds[k]}},
+			}, nil
+		}
+	}
+
+	raw, etag, err := cache.GetJSON(kAgyLocal, makeBuilder(kAgyLocal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz1, err := cache.GetGzipJSON(kAgyLocal, raw, etag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz2, err := cache.GetGzipJSON(kAgyLocal, raw, etag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unsafe.SliceData(gz1) != unsafe.SliceData(gz2) {
+		t.Fatal("expected GetGzipJSON to reuse cached pre-compressed byte slice")
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(gz1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil || !bytes.Equal(decoded, raw) {
+		t.Fatalf("gunzipped bytes did not match raw JSON: err=%v", err)
+	}
+
+	// Warm unrelated scopes and global scope.
+	if _, _, err := cache.GetJSON(kClaudeLocal, makeBuilder(kClaudeLocal)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cache.GetJSON(kAgyRemote, makeBuilder(kAgyRemote)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cache.GetJSON(kAll, makeBuilder(kAll)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Invalidate ONLY dev1 + Antigravity: must evict kAgyLocal and kAll,
+	// while keeping kClaudeLocal and kAgyRemote warm.
+	cache.InvalidateUsage("dev1", "Antigravity")
+
+	for _, k := range []dashboard.StatsCacheKey{kAgyLocal, kClaudeLocal, kAgyRemote, kAll} {
+		if _, _, err := cache.GetJSON(k, makeBuilder(k)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if builds[kAgyLocal] != 2 {
+		t.Fatalf("expected kAgyLocal invalidated (2 builds), got %d", builds[kAgyLocal])
+	}
+	if builds[kAll] != 2 {
+		t.Fatalf("expected kAll invalidated (2 builds), got %d", builds[kAll])
+	}
+	if builds[kClaudeLocal] != 1 {
+		t.Fatalf("expected unrelated source kClaudeLocal to stay warm (1 build), got %d", builds[kClaudeLocal])
+	}
+	if builds[kAgyRemote] != 1 {
+		t.Fatalf("expected unrelated device kAgyRemote to stay warm (1 build), got %d", builds[kAgyRemote])
+	}
+}
+
+func TestStatsCacheDeviceSummariesCachesAndInvalidates(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	cache := dashboard.NewStatsCacheWithClock(30*time.Second, func() time.Time { return now })
+
+	calls := 0
+	build := func() ([]model.DeviceSummary, error) {
+		calls++
+		return []model.DeviceSummary{{ID: "dev1", DisplayName: "Dev 1", Events: calls}}, nil
+	}
+
+	raw1, etag1, err := cache.GetDeviceSummariesJSON(build)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw2, etag2, err := cache.GetDeviceSummariesJSON(build)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || etag1 != etag2 || !bytes.Equal(raw1, raw2) {
+		t.Fatalf("expected cached device summaries: calls=%d etag1=%q etag2=%q", calls, etag1, etag2)
+	}
+	gz1, err := cache.GetDeviceSummariesGzip(raw1, etag1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz2, err := cache.GetDeviceSummariesGzip(raw1, etag1)
+	if err != nil || unsafe.SliceData(gz1) != unsafe.SliceData(gz2) {
+		t.Fatalf("expected cached gzip device summaries, err=%v", err)
+	}
+
+	cache.InvalidateUsage("dev1", "Antigravity")
+	_, etag3, err := cache.GetDeviceSummariesJSON(build)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 || etag3 == etag1 {
+		t.Fatalf("expected InvalidateUsage to refresh device summaries: calls=%d etag1=%q etag3=%q", calls, etag1, etag3)
 	}
 }
 
