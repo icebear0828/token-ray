@@ -822,6 +822,12 @@
       "cache_creation_price_per_m": 0,
       "output_price_per_m": 1.32
     },
+    "deepseek-v4-flash-202605": {
+      "input_price_per_m": 0.3,
+      "cached_price_per_m": 0.006,
+      "cache_creation_price_per_m": 0,
+      "output_price_per_m": 1.2
+    },
     "deepseek-v4-flash-thinking": {
       "input_price_per_m": 0.25,
       "cached_price_per_m": 0.025,
@@ -846,6 +852,12 @@
       "cache_creation_price_per_m": 0,
       "output_price_per_m": 2.77
     },
+    "deepseek-v4-pro-202606": {
+      "input_price_per_m": 1.32,
+      "cached_price_per_m": 0.044,
+      "cache_creation_price_per_m": 0,
+      "output_price_per_m": 3.96
+    },
     "deepseek-v4-pro-fast": {
       "input_price_per_m": 1.91,
       "cached_price_per_m": 0.16,
@@ -869,6 +881,18 @@
       "cached_price_per_m": 0.014,
       "cache_creation_price_per_m": 0,
       "output_price_per_m": 2.4
+    },
+    "deepseek-v4.1-flash-1017-maas": {
+      "input_price_per_m": 0.3,
+      "cached_price_per_m": 0.006,
+      "cache_creation_price_per_m": 0,
+      "output_price_per_m": 1.2
+    },
+    "deepseek-v4.1-flash-1017-spot": {
+      "input_price_per_m": 0.2,
+      "cached_price_per_m": 0.004,
+      "cache_creation_price_per_m": 0,
+      "output_price_per_m": 0.8
     },
     "deepseek-v4.1-flash-260910": {
       "input_price_per_m": 0.3,
@@ -924,6 +948,12 @@
       "cache_creation_price_per_m": 0,
       "output_price_per_m": 0.6
     },
+    "deepseek-v4p1-flash-1017-flex-spot": {
+      "input_price_per_m": 0.075,
+      "cached_price_per_m": 0.0015,
+      "cache_creation_price_per_m": 0,
+      "output_price_per_m": 0.3
+    },
     "deepseek-v4p1-flash-1017-spot": {
       "input_price_per_m": 0.21,
       "cached_price_per_m": 0.0042,
@@ -942,6 +972,12 @@
       "cache_creation_price_per_m": 0,
       "output_price_per_m": 1.8
     },
+    "deepseek-v4p1-flash-1017-us-spot": {
+      "input_price_per_m": 0.225,
+      "cached_price_per_m": 0.0045,
+      "cache_creation_price_per_m": 0,
+      "output_price_per_m": 0.9
+    },
     "deepseek-v4p1-flash-spot": {
       "input_price_per_m": 0.21,
       "cached_price_per_m": 0.0042,
@@ -953,6 +989,12 @@
       "cached_price_per_m": 0.009,
       "cache_creation_price_per_m": 0,
       "output_price_per_m": 1.8
+    },
+    "deepseek-v4p1-flash-us-spot": {
+      "input_price_per_m": 0.225,
+      "cached_price_per_m": 0.0045,
+      "cache_creation_price_per_m": 0,
+      "output_price_per_m": 0.9
     },
     "deepseek.r1-v1": {
       "input_price_per_m": 1.35,
@@ -1271,6 +1313,12 @@
       "cached_price_per_m": 0.075,
       "cache_creation_price_per_m": 0,
       "output_price_per_m": 7.5
+    },
+    "gemini-4-live": {
+      "input_price_per_m": 0.75,
+      "cached_price_per_m": 0.075,
+      "cache_creation_price_per_m": 0,
+      "output_price_per_m": 4.5
     },
     "gemini-4-neon": {
       "input_price_per_m": 3,
@@ -1998,6 +2046,12 @@
       "cache_creation_price_per_m": 12.5,
       "output_price_per_m": 50
     },
+    "gpt-6-astra-healthcare": {
+      "input_price_per_m": 10,
+      "cached_price_per_m": 1,
+      "cache_creation_price_per_m": 0,
+      "output_price_per_m": 50
+    },
     "gpt-6-astra-law": {
       "input_price_per_m": 10,
       "cached_price_per_m": 1,
@@ -2058,6 +2112,12 @@
       "cache_creation_price_per_m": 2.5,
       "output_price_per_m": 10
     },
+    "gpt-6.1-sol-healthcare": {
+      "input_price_per_m": 2,
+      "cached_price_per_m": 0.1,
+      "cache_creation_price_per_m": 0,
+      "output_price_per_m": 10
+    },
     "gpt-6.1-terra": {
       "input_price_per_m": 1,
       "cached_price_per_m": 0.05,
@@ -2065,6 +2125,12 @@
       "output_price_per_m": 5
     },
     "gpt-6.2-astra": {
+      "input_price_per_m": 8,
+      "cached_price_per_m": 0.4,
+      "cache_creation_price_per_m": 10,
+      "output_price_per_m": 40
+    },
+    "gpt-6.2-astra-healthcare": {
       "input_price_per_m": 8,
       "cached_price_per_m": 0.4,
       "cache_creation_price_per_m": 10,
@@ -2081,6 +2147,18 @@
       "cached_price_per_m": 0.1,
       "cache_creation_price_per_m": 2.5,
       "output_price_per_m": 10
+    },
+    "gpt-6.2-sol-healthcare": {
+      "input_price_per_m": 2,
+      "cached_price_per_m": 0.1,
+      "cache_creation_price_per_m": 2.5,
+      "output_price_per_m": 10
+    },
+    "gpt-6.3-astra": {
+      "input_price_per_m": 8,
+      "cached_price_per_m": 0.4,
+      "cache_creation_price_per_m": 10,
+      "output_price_per_m": 40
     },
     "gpt-audio": {
       "input_price_per_m": 2.5,
@@ -3390,6 +3468,18 @@
       "cache_creation_price_per_m": 0,
       "output_price_per_m": 0.25
     },
+    "qwen3.5-flash": {
+      "input_price_per_m": 0.1,
+      "cached_price_per_m": 0.01,
+      "cache_creation_price_per_m": 0.125,
+      "output_price_per_m": 0.4
+    },
+    "qwen3.5-flash-2026-02-23": {
+      "input_price_per_m": 0.1,
+      "cached_price_per_m": 0.01,
+      "cache_creation_price_per_m": 0,
+      "output_price_per_m": 0.4
+    },
     "qwen3.6-27b": {
       "input_price_per_m": 0.15,
       "cached_price_per_m": 0.015,
@@ -3450,6 +3540,18 @@
       "cache_creation_price_per_m": 3.125,
       "output_price_per_m": 7.5
     },
+    "qwen3.7-max-2026-05-20": {
+      "input_price_per_m": 2.5,
+      "cached_price_per_m": 0.5,
+      "cache_creation_price_per_m": 3.125,
+      "output_price_per_m": 7.5
+    },
+    "qwen3.7-max-2026-06-08": {
+      "input_price_per_m": 2.5,
+      "cached_price_per_m": 0.5,
+      "cache_creation_price_per_m": 3.125,
+      "output_price_per_m": 7.5
+    },
     "qwen3.7-plus": {
       "input_price_per_m": 0.32,
       "cached_price_per_m": 0.032,
@@ -3467,6 +3569,12 @@
       "cached_price_per_m": 0.1,
       "cache_creation_price_per_m": 0,
       "output_price_per_m": 3
+    },
+    "qwen3.8-27b-instant": {
+      "input_price_per_m": 0.4,
+      "cached_price_per_m": 0.1,
+      "cache_creation_price_per_m": 0,
+      "output_price_per_m": 2.4
     },
     "qwen3.8-flash": {
       "input_price_per_m": 0.15,
@@ -3492,6 +3600,12 @@
       "cache_creation_price_per_m": 0,
       "output_price_per_m": 0.47
     },
+    "qwen38-27b": {
+      "input_price_per_m": 0.1915,
+      "cached_price_per_m": 0.0532,
+      "cache_creation_price_per_m": 0,
+      "output_price_per_m": 2.4468
+    },
     "qwen3p7-plus": {
       "input_price_per_m": 0.4,
       "cached_price_per_m": 0.08,
@@ -3509,6 +3623,12 @@
       "cached_price_per_m": 0.075,
       "cache_creation_price_per_m": 1.875,
       "output_price_per_m": 4.5
+    },
+    "qwen4-max-spot": {
+      "input_price_per_m": 0.75,
+      "cached_price_per_m": 0.0375,
+      "cache_creation_price_per_m": 0,
+      "output_price_per_m": 2.25
     }
   }
 }
